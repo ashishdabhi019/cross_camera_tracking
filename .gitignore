@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.DS_Store
+outputs/*
+!outputs/.gitkeep
+models/*
+!models/.gitkeep
+data/videos/*
+!data/videos/.gitkeep
+data/clips_10min/
+data/synthetic/
+*.pt
+*.onnx
+*.engine

@@ -1,0 +1,111 @@
+# =====================================================================
+# Cross-camera tracking - default configuration
+# Every number below is a *starting point*. Tune on your own footage
+# (see scripts/tune.py and docs/TUNING.md).
+# =====================================================================
+project:
+  videos_dir: data/videos
+  output_dir: outputs
+  run_name: run1
+  video_extensions: [.mp4, .avi, .mov, .mkv, .m4v]
+
+# ---------------- 1. Person detection (YOLO11) ------------------------
+detector:
+  weights: yolo11m.pt        # yolo11s.pt / yolo11m.pt / yolo11l.pt / yolo11x.pt (or .engine / .onnx)
+  imgsz: 960                 # larger = better for small/far people, slower
+  conf: 0.25                 # low conf is OK: tracker + quality filters clean up later
+  iou: 0.6
+  device: auto               # auto | cpu | cuda:0
+  half: true                 # FP16 on GPU
+  vid_stride: 1              # 1 = every frame; 2 = every 2nd frame (faster)
+  min_box_height: 40         # drop tiny boxes (px, in original frame)
+
+# ---------------- 2. Single-camera tracking ---------------------------
+tracker:
+  backend: ultralytics       # ultralytics | precomputed
+  type: botsort              # botsort | bytetrack   (ultralytics backend only)
+  precomputed_dir: data/tracks   # <camera>.txt in MOT format (precomputed backend)
+  precomputed_frame_base: 1      # MOT files are 1-based
+  params:
+    track_high_thresh: 0.30
+    track_low_thresh: 0.10
+    new_track_thresh: 0.40
+    track_buffer: 90         # frames a lost track is kept alive (3 s @ 30 fps)
+    match_thresh: 0.80
+    fuse_score: true
+    gmc_method: sparseOptFlow   # camera-motion compensation; use "none" for fixed CCTV
+    proximity_thresh: 0.5
+    appearance_thresh: 0.25
+    with_reid: false         # our own Re-ID is used downstream, keep the tracker light
+
+# ---------------- 3. Re-ID embeddings ---------------------------------
+reid:
+  backend: torchreid         # torchreid | onnx | color_hist (weak fallback, no weights needed)
+  model_name: osnet_x1_0
+  weights: models/osnet_x1_0_msmt17.pt
+  onnx_path: models/osnet_x1_0_msmt17.onnx
+  num_classes: 1041          # classifier size of the MSMT17 checkpoint (head is unused at inference)
+  input_size: [256, 128]     # H, W
+  flip_tta: true             # average embedding of image + horizontal flip
+  camera_white_balance: false  # gray-world colour normalisation per camera before embedding.
+                               # Try it when cameras have clearly different colour casts (A/B test it!)
+  batch_size: 64
+  device: auto
+  half: true
+
+# ---------------- 4. Crop quality gating ------------------------------
+# Only good crops produce embeddings. This is the single biggest lever
+# against false matches (blurry / occluded / truncated crops lie).
+quality:
+  min_height: 64
+  min_width: 24
+  aspect_range: [1.2, 4.5]   # h / w of a plausible standing/walking person
+  min_conf: 0.40
+  border_margin: 3           # px; boxes touching the image border are truncated
+  max_occlusion: 0.35        # max fraction of the box covered by another person box
+  blur_ref: 120.0            # Laplacian variance regarded as "sharp"
+  min_quality: 0.35
+  embed_stride: 3            # embed every N-th processed frame of a track
+  max_embeds_per_track: 40
+
+# ---------------- 5. Tracklets ----------------------------------------
+tracklets:
+  min_frames: 10             # shorter tracklets are treated as noise and dropped
+  min_embeddings: 2          # tracklets with fewer are handled as "orphans"
+  max_prototypes: 12         # temporal-bin prototypes per tracklet
+  split:                     # cut a tracker track where the appearance changes abruptly (= ID switch)
+    enabled: true
+    threshold: 0.45          # cosine similarity between the two halves below which we split
+    min_support: 3           # min embeddings on each side of a cut (over-splitting is cheap: stage 3 re-merges)
+    max_splits: 3
+    cut_at_interactions: false  # (off by default - mixed results in testing) also cut at person-person occlusions (where ID switches happen);
+                                # stage 3 re-links the pieces. A/B test this on your footage.
+    interaction_occ: 0.30       # box covered >= this by another person counts as an interaction
+    min_interaction_frames: 2
+    min_piece_obs: 6            # never create pieces shorter than this
+
+# ---------------- 6. Cross-camera association ------------------------
+association:
+  method: agglomerative      # agglomerative (recommended) | hungarian (baseline)
+  mean_weight: 0.7           # sim = w*cos(mean) + (1-w)*chamfer(prototypes)
+  cross_cam_threshold: 0.62  # merge threshold, tracklets from different cameras
+  same_cam_threshold: 0.55   # merge threshold, same camera (fragment stitching); lower: motion also confirms
+  pair_floor_margin: 0.30    # no merge if ANY member pair is below (threshold - margin); stops chaining
+  max_overlap_frames: 5      # same camera: tracklets overlapping more than this can't be the same person
+  center_embeddings: false   # subtract per-camera mean embedding (helps big domain gaps; risky with few IDs)
+  spatiotemporal:
+    enabled: true
+    max_gap_sec: 3.0
+    max_dist_ratio: 1.5      # allowed travel per (1 s + gap) in box-heights
+    bonus: 0.10
+  attach_orphans: true       # attach (nearly) embedding-less tracklets by motion continuity + appearance floor
+  orphan_min_sim: 0.45       # an orphan with >=1 embedding must still look this similar to its motion partner
+  drop_short_tracklets: true
+
+# ---------------- 7. Outputs ------------------------------------------
+output:
+  render_videos: true
+  render_mosaic: true
+  mosaic_height: 360
+  gallery_per_identity: 8
+  video_codec: mp4v

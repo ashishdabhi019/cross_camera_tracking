@@ -1,0 +1,9 @@
+.git
+.venv
+outputs
+data/videos
+data/synthetic
+__pycache__
+*.pt
+*.onnx
+*.engine

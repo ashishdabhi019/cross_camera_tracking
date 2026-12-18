@@ -1,0 +1,18 @@
+# --- core (always needed) ---
+numpy>=1.24
+scipy>=1.10
+opencv-python>=4.8
+PyYAML>=6.0
+matplotlib>=3.7
+tqdm>=4.65
+
+# --- detection + single-camera tracking (YOLO11, BoT-SORT, ByteTrack) ---
+# Install PyTorch first for your CUDA version: https://pytorch.org/get-started/locally/
+ultralytics>=8.3.0
+lap>=0.5.12          # needed by the ultralytics trackers
+
+# --- Re-ID ---
+gdown>=5.0           # downloads OSNet weights from Google Drive
+onnxruntime>=1.17    # use onnxruntime-gpu instead on a GPU box
+# torchreid is installed from git (see README, section "Install"):
+#   pip install git+https://github.com/KaiyangZhou/deep-person-reid.git
