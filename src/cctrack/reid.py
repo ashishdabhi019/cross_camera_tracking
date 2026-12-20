@@ -1,12 +1,12 @@
-"""Re-ID embedding extractors.
+"""Person Re-ID feature extractors.
 
 Backends
 --------
-torchreid   OSNet (and any torchreid model) with MSMT17/Market weights  [recommended]
-onnx        any Re-ID model exported to ONNX (CPU / CUDA / TensorRT via onnxruntime)
-color_hist  weight-free handcrafted colour descriptor. Weak. For smoke tests/baselines only.
+torchreid   PyTorch Re-ID backbones (e.g. osnet_ain_x1_0 / osnet_x1_0) [default]
+onnx        ONNX Runtime inference for exported Re-ID backbones (CPU / CUDA / TensorRT)
+color_hist  Weight-free HSV color histogram fallback for fast CPU tests and baselines
 
-All backends return L2-normalised float32 vectors, so cosine similarity == dot product.
+All backends output L2-normalized float32 embeddings so cosine similarity equals dot product.
 """
 from __future__ import annotations
 
@@ -135,9 +135,7 @@ class TorchReIDEmbedder(Embedder):
                 from torchreid.reid.utils import load_pretrained_weights
             except Exception as e:
                 raise ImportError(
-                    "torchreid is not installed. Install it with:\n"
-                    "  pip install git+https://github.com/KaiyangZhou/deep-person-reid.git\n"
-                    "or set reid.backend=onnx (see docs/DEPLOYMENT.md) / reid.backend=color_hist."
+                    "torchreid is not installed. Install torchreid, or use reid.backend='onnx' / 'color_hist'."
                 ) from e
         weights = Path(weights)
         if not weights.exists():
@@ -175,6 +173,8 @@ class TorchReIDEmbedder(Embedder):
         return fc[1](fc[0](gap_vec)).float()
 
     def _forward_features(self, x):
+        # pre_relu_bn / pre_relu_parts read the BNNeck projection before ReLU and split
+        # upper/lower spatial halves so Re-ID preserves fine-grained clothing separation.
         if self.feature_mode == "default" or not self._has_parts_api:
             return self.model(x).float()
         fm = self.model.featuremaps(x)

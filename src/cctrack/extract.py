@@ -126,7 +126,8 @@ def extract_camera(cfg, video_path: Path, camera: str, embedder: Embedder, work_
             continue
         cq, ok, occ = cheap_quality(frame.shape, boxes, confs, q)
 
-        # which boxes are due for an embedding this frame?
+        # Throttle re-embedding once a stationary track fills its sample budget,
+        # but always re-embed immediately after emerging from occlusion.
         due = []
         for i in range(len(boxes)):
             tid = int(ids[i])

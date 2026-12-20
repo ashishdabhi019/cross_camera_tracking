@@ -3,7 +3,7 @@
 
 Examples
   python scripts/run_pipeline.py
-  python scripts/run_pipeline.py --run-name exp2 --set association.cross_cam_threshold=0.68
+  python scripts/run_pipeline.py --run-name exp2 --set association.cross_cam_threshold=0.38
   python scripts/run_pipeline.py --run-name exp2 --no-render          # association only (re-uses the cache)
 """
 import argparse

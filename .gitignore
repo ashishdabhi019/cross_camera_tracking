@@ -14,3 +14,7 @@ data/synthetic/
 *.pt
 *.onnx
 *.engine
+
+# Frontend dependencies and build bundle
+frontend/node_modules/
+frontend/dist/

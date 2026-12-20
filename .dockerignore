@@ -2,7 +2,9 @@
 .venv
 outputs
 data/videos
+data/clips_10min
 data/synthetic
+frontend/node_modules
 __pycache__
 *.pt
 *.onnx

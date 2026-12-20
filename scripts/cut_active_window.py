@@ -1,19 +1,13 @@
 #!/usr/bin/env python
-"""Find the most ACTIVE stretch of footage and cut that same time window from every camera.
+"""Extract a synchronized high-activity window across multiple camera videos.
 
-Why: the start of CCTV recordings is often an empty room. Re-ID needs people who MOVE and show up in
-several cameras, so cut where the action is instead of "the first 15 minutes".
+Compares consecutive sampled frames per second to find the busiest shared time interval,
+normalized per camera so one busy view does not drown out quieter entrance views.
 
-How it works (no AI, only OpenCV): every second one frame is compared with the previous sampled frame; the share of
-pixels that changed is the "activity" of that second. Each camera is normalised by its own typical activity (so a busy
-bullpen cannot drown out a quiet entrance), then the window with the highest average over all cameras wins.
-
-Standalone: needs only  opencv-python, numpy  (matplotlib optional, for the activity picture).
-
-Examples
-  python scripts/cut_active_window.py --src data/videos --out data/clips_15min --minutes 15 --fps-out 10
-  python scripts/cut_active_window.py --src data/videos --scan-only          # just look, do not cut
-  python scripts/cut_active_window.py --src data/videos --start-min 0 --minutes 10   # YOU choose the start (no scan, fast)
+Examples:
+  python scripts/cut_active_window.py --src data/videos --out data/clips_10min --minutes 10 --fps-out 12.5
+  python scripts/cut_active_window.py --src data/videos --scan-only
+  python scripts/cut_active_window.py --src data/videos --start-min 0 --minutes 10
 """
 import argparse
 import os
@@ -30,7 +24,7 @@ def activity(path, sample_fps=1.0):
     """Changed-pixel fraction for every sampled second. Returns (scores, fps, total_frames)."""
     cap = cv2.VideoCapture(path)
     if not cap.isOpened():
-        raise SystemExit(f"CANNOT OPEN {path}\n  (CCTV files are often H.265; try:  brew install ffmpeg  and re-encode, or tell me)")
+        raise SystemExit(f"Cannot open {path} (if encoded as H.265/HEVC, re-encode with ffmpeg to H.264 first)")
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     step = max(int(round(fps / sample_fps)), 1)
@@ -82,7 +76,7 @@ def main():
         for f in files:
             cap = cv2.VideoCapture(os.path.join(a.src, f))
             if not cap.isOpened():
-                raise SystemExit(f"CANNOT OPEN {f}\n  (CCTV files are often H.265; try:  brew install ffmpeg  and re-encode, or tell me)")
+                raise SystemExit(f"Cannot open {f} (if encoded as H.265/HEVC, re-encode with ffmpeg to H.264 first)")
             fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
             total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             cap.release()

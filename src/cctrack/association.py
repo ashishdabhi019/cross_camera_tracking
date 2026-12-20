@@ -1,11 +1,10 @@
-"""Stage 3: global identity assignment across cameras.
+"""Stage 3: cross-camera tracklet association and global identity assignment.
 
-Why constrained agglomerative clustering (and not frame-by-frame gallery matching)?
-  * the videos are offline, so we can use *all* evidence of a tracklet at once;
-  * one decision per tracklet-pair instead of one per frame => far fewer chances to be wrong;
-  * hard constraints are enforced: one person cannot be two overlapping tracklets in the same camera;
-  * average linkage + a pair floor stops "chaining" (A~B, B~C, but A!~C) which creates false matches;
-  * the same step repairs within-camera fragmentation and tracker ID switches.
+Key safeguards in constrained agglomerative clustering:
+  * Cannot-link constraints prevent merging tracks that overlap inside the same camera.
+  * Mean-centering suppresses shared backbone/lighting bias across all cameras.
+  * Dual-part HSV clothing veto + pair-floor checks prevent transitive identity chains.
+  * Ambiguity deferral holds uncertain rival matches separate instead of forcing guesses.
 """
 from __future__ import annotations
 
@@ -39,7 +38,7 @@ def apply_camera_centering(tracklets: list[Tracklet]) -> None:
 
 
 def _centered_views(tracklets: list[Tracklet], acfg) -> list[Tracklet]:
-    """Return lightweight copies with non-destructive global/camera centering applied."""
+    # Subtract shared camera/backbone bias so unrelated embeddings spread cleanly across the unit sphere.
     views = [copy.copy(t) for t in tracklets]
     legacy = bool(getattr(acfg, "center_embeddings", False))
     mode = "camera" if legacy else str(getattr(acfg, "center_mode", "global")).lower()

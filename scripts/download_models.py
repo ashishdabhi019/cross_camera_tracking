@@ -1,13 +1,9 @@
 #!/usr/bin/env python
-"""Download model weights.
+"""Download YOLOv11 detection weights and OSNet Re-ID checkpoints into models/.
 
-  python scripts/download_models.py                  # YOLO11m + OSNet x1.0 (MSMT17)
-  python scripts/download_models.py --yolo yolo11x.pt --reid osnet_ain_x1_0_msmt17
-  python scripts/download_models.py --check          # also load the Re-ID weights and run a probe
-
-The OSNet checkpoints are the torchreid model-zoo weights; the Google-Drive ids below are the ones
-BoxMOT (v26) lists in boxmot/reid/core/catalog.py. If Google Drive refuses the download (quota),
-download the file manually in a browser from the same link and save it to models/<name>.pt
+Examples:
+  python scripts/download_models.py --check
+  python scripts/download_models.py --yolo yolo11m.pt --reid osnet_ain_x1_0_msmt17
 """
 import argparse
 from pathlib import Path
@@ -28,7 +24,7 @@ REID_URLS = {
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--yolo", default="yolo11m.pt", help="yolo11n/s/m/l/x.pt (downloaded by ultralytics)")
-    ap.add_argument("--reid", default="osnet_x1_0_msmt17", choices=sorted(REID_URLS))
+    ap.add_argument("--reid", default="osnet_ain_x1_0_msmt17", choices=sorted(REID_URLS))
     ap.add_argument("--skip-yolo", action="store_true")
     ap.add_argument("--check", action="store_true", help="load the Re-ID weights with torchreid as a sanity check")
     a = ap.parse_args()

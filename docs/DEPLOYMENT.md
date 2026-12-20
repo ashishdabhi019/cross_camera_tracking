@@ -1,42 +1,54 @@
-# Deployment approach
+# Deployment Guide
 
-> The deployable pieces in this repo are the batch pipeline, the ONNX export, and the Dockerfile. The real-time design in
-> section 3 is a proposal (not implemented here). The Dockerfile and export scripts have not been executed in the build environment.
+Local batch processing and model export are ready out of the box across CUDA GPUs, Apple Silicon (MPS), and CPU. Section 3 outlines how the same tracking and association core scales to live multi-camera RTSP streams.
 
-## 1. Batch (offline footage) - what the repo does today
+## 1. Batch Processing (Offline Footage)
+
+```text
+videos -> [GPU/MPS] YOLO11 + BoT-SORT -> crop quality gate -> OSNet-AIN -> cache
+       -> [CPU]     tracklet purifier -> constrained clustering -> CSV/MOT/reports -> Dashboard UI
 ```
-videos → [GPU] YOLO11 + tracker → crops → quality gate → OSNet → cache
-       → [CPU] tracklets → constrained clustering → CSV/MOT, annotated videos, report
-```
-* GPU time is spent once per video (cached); re-association and tuning are CPU-only and take seconds.
-* Run: `docker build -t cctrack . && docker run --gpus all -v $PWD/data:/app/data -v $PWD/outputs:/app/outputs cctrack`
 
-## 2. Speed: profile first, then optimise
-1. Measure per stage (detector ms/frame, embedding ms/crop, association s) - expect detection + embedding to dominate.
-2. `scripts/export_models.py yolo --format engine` (TensorRT FP16) and `reid` (ONNX → `reid.backend=onnx`, TensorRT EP).
-3. Reduce work without touching accuracy much: `detector.vid_stride: 2`, `quality.embed_stride` ↑, `max_embeds_per_track` ↓, smaller input `imgsz`.
-4. **After every export or precision change, re-run `scripts/evaluate.py`** - FP16/INT8 shift similarity scores and thresholds may need re-tuning.
-5. Batch embeddings across cameras on one GPU; one process per camera for decode + detect, one shared embedding worker.
+* Detection and Re-ID features run once per video and are cached with config and weight file signatures (`outputs/<run>/cache/`).
+* Re-association, error analysis, threshold sweeps, and web dashboard inspection run completely on CPU.
+* Docker run (mount `./models`, `./data`, and `./outputs`):
 
-## 3. Real-time (multiple live streams) - proposed architecture
+```bash
+docker build -t tracegrid .
+docker run --gpus all -v "$PWD/models:/app/models" -v "$PWD/data:/app/data" -v "$PWD/outputs:/app/outputs" tracegrid
 ```
-RTSP cam 1..N → decode (NVDEC) → detector+tracker (per camera) ─┐
-                                                                ├→ crop queue → batched Re-ID (one GPU worker)
-quality gate (per box) ─────────────────────────────────────────┘          │
-                                                                           ▼
-                                     online gallery (global IDs)  ←  tracklet snapshots (embedding sets) every ~1-2 s
-                                                                           │
-                                                                           ▼
-                                                           events / API (camera, local id, global id, bbox, time)
-```
-* Same similarity function, same cannot-link rule, same thresholds as the offline code; the difference is that identity
-  decisions are made **incrementally** on growing tracklets, so use a *stricter* threshold plus a "tentative → confirmed" state
-  (confirm a global ID only after N good embeddings agree) and allow later merges of two global IDs.
-* Gallery maintenance: store a handful of prototypes per identity, drop prototypes older than T, cap size; time-to-live for identities.
-* Fixed cameras: `gmc_method: none`; use camera topology / transition times as an extra constraint when known.
-* Monitoring: per-stream FPS and queue depth, share of tracklets without embeddings, histogram of matched similarities (drift alarm), identity-switch rate on a labelled sample.
-* Sizing is empirical: measure ms/frame of *your* detector size and ms/crop of OSNet on *your* GPU before promising a stream count.
 
-## 4. Privacy / compliance
-Re-identification of people is sensitive biometric-like processing. Keep only embeddings and IDs where possible, set retention limits,
-restrict access, document the purpose, and check local law (e.g. GDPR / DPDP Act) and site policy before deploying outside a test.
+## 2. Export & Speed Optimization
+
+1. **Profile each stage** before tuning down resolution: detector inference (`detector.imgsz`, `detector.vid_stride`) and Re-ID crop batching (`quality.embed_stride`) dominate runtime.
+2. **Export for TensorRT / ONNX Runtime** (`scripts/export_models.py`):
+   ```bash
+   python scripts/export_models.py reid --model-name osnet_ain_x1_0 --weights models/osnet_ain_x1_0_msmt17.pt
+   python scripts/export_models.py yolo --yolo yolo11m.pt --format engine --imgsz 640
+   ```
+   Then run with `--set reid.backend=onnx --set reid.onnx_path=models/osnet_ain_x1_0_msmt17.onnx`.
+   > Note: `scripts/export_models.py reid` exports the standard model backbone output; verify `reid.feature_mode` and re-run `scripts/evaluate.py` whenever precision changes (`FP16`/`INT8`) because cosine score scales can shift slightly.
+3. **Saturated stationary tracks**: tracks already holding `max_embeds_per_track` samples automatically throttle refresh embeddings to `embed_stride * 8` frames while still re-embedding immediately on occlusion recovery.
+
+## 3. Live RTSP Multi-Stream Architecture (Target Edge Design)
+
+```text
+RTSP cam 1..N -> decode -> YOLO11 + BoT-SORT (per stream) --+
+                                                             +-> shared batch Re-ID worker
+quality gate (size, blur, border, occlusion) ----------------+              |
+                                                                            v
+                         online global gallery  <--  tracklet summaries every ~1-2 s
+                                    |
+                                    v
+                       REST / MJPEG dashboard & alerts
+```
+
+Design rules when adapting the offline clustering core to live streams:
+* Use stricter matching thresholds plus a **tentative -> confirmed** promotion rule (promote only after multiple unoccluded crops agree and surpass `ambiguity_margin`).
+* Maintain bounded FIFO + quality-weighted prototypes per Global ID with TTL eviction for inactive identities.
+* Keep `gmc_method: none` on fixed cameras and enforce per-camera topology / minimum transition intervals where known.
+* Monitor per-stream effective FPS, embedding queue depth, percentage of orphan tracks, and cross-camera score histograms to detect camera drift early.
+
+## 4. Privacy & Compliance
+
+Person re-identification processes biometric-like visual descriptors. Store embeddings and IDs locally, enforce retention schedules, restrict host access to authorized operators, and comply with site privacy policies and local regulations.

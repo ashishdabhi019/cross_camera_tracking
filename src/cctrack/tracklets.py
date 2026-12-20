@@ -21,7 +21,7 @@ class Tracklet:
     cam_idx: int
     local_id: int                  # id given by the single-camera tracker
     seg: int                       # segment index after splitting (0 = whole/first)
-    obs: np.ndarray                # (n, 9) rows of CameraData.obs, sorted by frame
+    obs: np.ndarray                # (n, 10) rows of CameraData.obs sorted by frame
     embs: np.ndarray               # (m, D)
     emb_q: np.ndarray              # (m,)
     emb_frames: np.ndarray         # (m,)
@@ -127,6 +127,7 @@ def interaction_cut_frames(frames: np.ndarray, occ: np.ndarray, thr: float, min_
 
 
 def _compute_purity(embs: np.ndarray, mu_split: np.ndarray | None) -> float:
+    """Mean cosine agreement around the tracklet mean vector (1.0 = completely consistent)."""
     if len(embs) < 2:
         return 1.0
     ec = l2norm(embs - mu_split) if mu_split is not None else embs
@@ -172,7 +173,7 @@ def overlap_median_iou(a: Tracklet, b: Tracklet) -> tuple[int, float]:
 
 def _dedup_camera_tracklets(ts: list[Tracklet], max_protos: int, mu_split: np.ndarray | None,
                             min_iou: float, min_sim: float, min_ov: int) -> list[Tracklet]:
-    """Consolidate overlapping twin NMS detections of the exact same person within one camera."""
+    """Merge overlapping duplicate detector tracks belonging to the same person in one camera."""
     n = len(ts)
     if n < 2:
         return ts

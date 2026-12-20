@@ -1,12 +1,12 @@
 #!/usr/bin/env python
-"""Export models for deployment (ONNX Runtime / TensorRT).
+"""Export YOLO11 or OSNet Re-ID models to ONNX / TensorRT for deployment.
 
-  python scripts/export_models.py reid                       # OSNet -> models/osnet_x1_0_msmt17.onnx (dynamic batch)
-  python scripts/export_models.py yolo --format engine       # YOLO11 -> TensorRT engine (needs a GPU + TensorRT)
-  python scripts/export_models.py yolo --format onnx
+Examples:
+  python scripts/export_models.py reid
+  python scripts/export_models.py yolo --format engine --imgsz 640
+  python scripts/export_models.py yolo --format onnx --imgsz 640
 
-Then use:   detector.weights=yolo11m.engine     reid.backend=onnx  reid.onnx_path=models/osnet_x1_0_msmt17.onnx
-Always re-run the evaluation after exporting: FP16 / INT8 can change similarity scores slightly.
+Always re-evaluate after precision changes (FP16/INT8) because cosine thresholds can shift.
 """
 import argparse
 from pathlib import Path
@@ -51,14 +51,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="what", required=True)
     r = sub.add_parser("reid")
-    r.add_argument("--model-name", default="osnet_x1_0")
-    r.add_argument("--weights", default=str(ROOT / "models/osnet_x1_0_msmt17.pt"))
+    r.add_argument("--model-name", default="osnet_ain_x1_0")
+    r.add_argument("--weights", default=str(ROOT / "models/osnet_ain_x1_0_msmt17.pt"))
     r.add_argument("--num-classes", type=int, default=1041)
-    r.add_argument("--out", default=str(ROOT / "models/osnet_x1_0_msmt17.onnx"))
+    r.add_argument("--out", default=str(ROOT / "models/osnet_ain_x1_0_msmt17.onnx"))
     y = sub.add_parser("yolo")
     y.add_argument("--yolo", default="yolo11m.pt")
     y.add_argument("--format", default="engine", choices=["engine", "onnx"])
-    y.add_argument("--imgsz", type=int, default=960)
+    y.add_argument("--imgsz", type=int, default=640)
     y.add_argument("--half", action="store_true", default=True)
     a = ap.parse_args()
     setup_logging()
