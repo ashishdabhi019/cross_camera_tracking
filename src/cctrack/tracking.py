@@ -42,9 +42,12 @@ def video_meta(path: Path) -> dict:
     return meta
 
 
-def write_tracker_yaml(tcfg, out_dir: Path) -> Path:
+def write_tracker_yaml(tcfg, out_dir: Path, effective_fps: float | None = None) -> Path:
     """Materialise the tracker params as an ultralytics tracker yaml."""
     params = dict(tcfg.params)
+    buf_sec = float(tcfg.get("track_buffer_sec", 0.0) or 0.0)
+    if effective_fps is not None and buf_sec > 0:
+        params["track_buffer"] = max(8, int(round(buf_sec * float(effective_fps))))
     if tcfg.type == "botsort":
         data = {"tracker_type": "botsort", **params}
     elif tcfg.type == "bytetrack":
@@ -67,8 +70,15 @@ def iter_ultralytics(cfg, video_path: Path, work_dir: Path) -> Iterator[TrackedF
         raise ImportError("ultralytics is not installed: pip install ultralytics") from e
 
     d = cfg.detector
+    stride = max(int(d.vid_stride), 1)
+    effective_fps = None
+    if Path(video_path).exists():
+        try:
+            effective_fps = video_meta(video_path)["fps"] / stride
+        except Exception:
+            effective_fps = None
     device = resolve_device(d.device)
-    tracker_yaml = write_tracker_yaml(cfg.tracker, work_dir)
+    tracker_yaml = write_tracker_yaml(cfg.tracker, work_dir, effective_fps=effective_fps)
     model = YOLO(d.weights)  # fresh model per video => fresh tracker state
     stream = model.track(
         source=str(video_path), stream=True, persist=True, classes=[0],

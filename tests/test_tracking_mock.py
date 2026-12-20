@@ -85,3 +85,14 @@ def test_tracker_yaml_variants(tmp_path):
     cfg = load_config(None, ["tracker.type=botsort", "tracker.params.gmc_method=none"])
     d = yaml.safe_load(open(write_tracker_yaml(cfg.tracker, tmp_path)))
     assert d["gmc_method"] is None or d["gmc_method"] == "none"
+
+
+def test_write_tracker_yaml_fps_scaled(tmp_path):
+    import yaml
+    from cctrack.config import load_config
+    from cctrack.tracking import write_tracker_yaml
+
+    cfg = load_config(None, ["tracker.track_buffer_sec=2.0", "tracker.type=botsort"])
+    yp = write_tracker_yaml(cfg.tracker, tmp_path, effective_fps=12.5)
+    data = yaml.safe_load(yp.read_text())
+    assert data["track_buffer"] == 25

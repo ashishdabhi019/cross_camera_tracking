@@ -93,6 +93,7 @@ def evaluate_run(run_dir: Path, gt_dir: Path | None = None, labels_csv: Path | N
                 ids = t["global_id"] if key else (ci * 1_000_000 + t["local_id"])
                 lst.append((t["frame"], t["boxes"], ids, gt[cam]))
             out["identity"][name].update(_r(M.idf1_pooled(lst, sparse, iou_thr)))
+            out["identity"][name].update(_r(M.hota_pooled(lst, sparse)))
 
     # ---- tracklet-level: false / missed matches, purity, retrieval ------------------------------
     tl = M.tracklet_labels(A["tid"], A["gt"])
@@ -137,10 +138,14 @@ def format_markdown(res: dict) -> str:
               "two people must be labelled with one row per person (start_frame/end_frame), otherwise correct splits are "
               "counted as errors and 'ID switches' become meaningless. Detection and MOTA are not available without box GT.", ""]
     L += ["## Identity matching (headline)", "",
-          "| system | identity accuracy | ID switches | IDF1 (pooled) | IDP | IDR |", "|---|---|---|---|---|---|"]
+          "| system | identity accuracy | ID switches | IDF1 (pooled) | IDP | IDR | HOTA | DetA | AssA |", "|---|---|---|---|---|---|---|---|---|"]
     for k, label in (("final", "**ours (global IDs)**"), ("raw_tracker", "raw tracker (per-camera IDs)")):
         d = ident[k]
-        L.append(f"| {label} | {d['accuracy']:.4f} | {d['id_switches']} | {d.get('idf1', '-')} | {d.get('idp', '-')} | {d.get('idr', '-')} |")
+        L.append(
+            f"| {label} | {d['accuracy']:.4f} | {d['id_switches']} | {d.get('idf1', '-')} | "
+            f"{d.get('idp', '-')} | {d.get('idr', '-')} | {d.get('hota', '-')} | "
+            f"{d.get('deta', '-')} | {d.get('assa', '-')} |"
+        )
     L += ["", "_identity accuracy = share of labelled detections carrying the correct identity under the best 1-to-1 "
               "identity mapping (IDF1 with detections taken as given)._", ""]
     if "detection" in res:

@@ -83,19 +83,37 @@ class ColorHistEmbedder(Embedder):
         vv = np.sqrt(vv / max(vv.sum(), 1e-9))
         return np.concatenate([hs, 0.5 * vv])
 
+    def _torso_legs_vecs(self, crop: np.ndarray, gx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        im = cv2.resize(crop, (32, 96), interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(im, cv2.COLOR_BGR2HSV)
+        torso, legs = hsv[14:50], hsv[50:94]
+        vt = self._stripe(torso, np.tile(gx, (torso.shape[0], 1)))
+        vl = self._stripe(legs, np.tile(gx, (legs.shape[0], 1)))
+        return vt, vl
+
+    def embed_parts(self, crops: list[np.ndarray]) -> np.ndarray:
+        """Return (N, 152) where [:76] is L2-normed torso HSV and [76:] is L2-normed legs HSV."""
+        if not crops:
+            return np.zeros((0, self.dim), np.float32)
+        xs = np.linspace(-1, 1, 32, dtype=np.float32)
+        gx = np.exp(-0.5 * (xs / 0.6) ** 2)
+        out = np.empty((len(crops), self.dim), dtype=np.float32)
+        half = self.dim // 2
+        for i, c in enumerate(crops):
+            vt, vl = self._torso_legs_vecs(c, gx)
+            out[i, :half] = l2norm(vt.astype(np.float32))
+            out[i, half:] = l2norm(vl.astype(np.float32))
+        return out
+
     def embed(self, crops: list[np.ndarray]) -> np.ndarray:
+        if not crops:
+            return np.zeros((0, self.dim), np.float32)
         feats = []
         xs = np.linspace(-1, 1, 32, dtype=np.float32)
         gx = np.exp(-0.5 * (xs / 0.6) ** 2)  # centre-weighted: ignore background at the sides
         for c in crops:
-            im = cv2.resize(c, (32, 96), interpolation=cv2.INTER_AREA)
-            hsv = cv2.cvtColor(im, cv2.COLOR_BGR2HSV)
-            torso, legs = hsv[14:50], hsv[50:94]
-            f = np.concatenate([
-                self._stripe(torso, np.tile(gx, (torso.shape[0], 1))),
-                self._stripe(legs, np.tile(gx, (legs.shape[0], 1))),
-            ])
-            feats.append(f)
+            vt, vl = self._torso_legs_vecs(c, gx)
+            feats.append(np.concatenate([vt, vl]))
         return l2norm(np.asarray(feats, dtype=np.float32))
 
 
@@ -104,7 +122,8 @@ class TorchReIDEmbedder(Embedder):
     name = "torchreid"
 
     def __init__(self, model_name, weights, num_classes=1041, input_size=(256, 128),
-                 device="auto", half=True, flip_tta=True, batch_size=64, **_):
+                 device="auto", half=True, flip_tta=True, batch_size=64,
+                 feature_mode="default", part_weight=0.45, **_):
         import torch
 
         try:
@@ -131,6 +150,8 @@ class TorchReIDEmbedder(Embedder):
         self.flip = flip_tta
         self.bs = batch_size
         self.size = tuple(input_size)
+        self.feature_mode = str(feature_mode or "default")
+        self.part_weight = float(part_weight)
         model = torchreid.models.build_model(name=model_name, num_classes=num_classes,
                                              loss="softmax", pretrained=False)
         load_pretrained_weights(model, str(weights))
@@ -138,11 +159,38 @@ class TorchReIDEmbedder(Embedder):
         if self.half:
             model.half()
         self.model = model
+        self._has_parts_api = (
+            hasattr(model, "featuremaps") and hasattr(model, "global_avgpool")
+            and hasattr(model, "fc") and len(model.fc) >= 2
+        )
         with torch.no_grad():
             probe = torch.zeros(1, 3, *self.size, device=self.device,
                                 dtype=torch.float16 if self.half else torch.float32)
-            self.dim = int(model(probe).shape[-1])
-        log.info("TorchReID %s loaded on %s (dim=%d, half=%s)", model_name, self.device, self.dim, self.half)
+            self.dim = int(self._forward_features(probe).shape[-1])
+        log.info("TorchReID %s loaded on %s (mode=%s, dim=%d, half=%s)",
+                 model_name, self.device, self.feature_mode, self.dim, self.half)
+
+    def _bn_project(self, gap_vec):
+        fc = self.model.fc
+        return fc[1](fc[0](gap_vec)).float()
+
+    def _forward_features(self, x):
+        if self.feature_mode == "default" or not self._has_parts_api:
+            return self.model(x).float()
+        fm = self.model.featuremaps(x)
+        gap = self.model.global_avgpool(fm).view(fm.size(0), -1)
+        g = self._bn_project(gap)
+        if self.feature_mode == "pre_relu_bn":
+            return g
+        if self.feature_mode == "pre_relu_parts":
+            h_mid = max(1, fm.shape[2] // 2)
+            up = self._bn_project(fm[:, :, :h_mid, :].mean(dim=(2, 3)))
+            lo = self._bn_project(fm[:, :, h_mid:, :].mean(dim=(2, 3)))
+            gn = g / g.norm(dim=1, keepdim=True).clamp(min=1e-6)
+            un = up / up.norm(dim=1, keepdim=True).clamp(min=1e-6)
+            ln = lo / lo.norm(dim=1, keepdim=True).clamp(min=1e-6)
+            return self.torch.cat([gn, self.part_weight * un, self.part_weight * ln], dim=1)
+        raise ValueError(f"unknown reid.feature_mode: {self.feature_mode}")
 
     def embed(self, crops: list[np.ndarray]) -> np.ndarray:
         if not crops:
@@ -154,9 +202,9 @@ class TorchReIDEmbedder(Embedder):
                 x = torch.from_numpy(_preprocess(crops[i:i + self.bs], self.size)).to(self.device)
                 if self.half:
                     x = x.half()
-                f = self.model(x).float()
+                f = self._forward_features(x)
                 if self.flip:
-                    f = f + self.model(torch.flip(x, dims=[3])).float()
+                    f = f + self._forward_features(torch.flip(x, dims=[3]))
                 outs.append(f.cpu().numpy())
         return l2norm(np.concatenate(outs, 0).astype(np.float32))
 
@@ -225,7 +273,9 @@ def build_embedder(cfg_reid) -> Embedder:
             model_name=cfg_reid.model_name, weights=resolve_path(cfg_reid.weights),
             num_classes=cfg_reid.num_classes, input_size=tuple(cfg_reid.input_size),
             device=cfg_reid.device, half=cfg_reid.half, flip_tta=cfg_reid.flip_tta,
-            batch_size=cfg_reid.batch_size)
+            batch_size=cfg_reid.batch_size,
+            feature_mode=cfg_reid.get("feature_mode", "default"),
+            part_weight=float(cfg_reid.get("part_weight", 0.45)))
     if kind == "onnx":
         return OnnxEmbedder(onnx_path=resolve_path(cfg_reid.onnx_path), input_size=tuple(cfg_reid.input_size),
                             device=cfg_reid.device, flip_tta=cfg_reid.flip_tta, batch_size=cfg_reid.batch_size)

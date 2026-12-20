@@ -32,18 +32,38 @@ def discover_videos(cfg) -> dict[str, Path]:
     return names
 
 
-def _signature(cfg) -> str:
-    keys = {k: cfg[k] for k in ("detector", "tracker", "reid", "quality")} | {"cache_version": CACHE_VERSION}
+def _file_sig(path_str: str | None) -> dict | None:
+    if not path_str:
+        return None
+    p = resolve_path(path_str)
+    if p.is_file():
+        st = p.stat()
+        return {"path": p.name, "size": st.st_size, "mtime": int(st.st_mtime)}
+    return {"path": str(path_str)}
+
+
+def _signature(cfg, video_path: Path | None = None) -> str:
+    keys = {k: cfg[k] for k in ("detector", "tracker", "reid", "quality")} | {
+        "cache_version": CACHE_VERSION,
+        "weight_sigs": {
+            "detector": _file_sig(cfg.detector.get("weights")),
+            "reid_pt": _file_sig(cfg.reid.get("weights")),
+            "reid_onnx": _file_sig(cfg.reid.get("onnx_path")),
+        },
+    }
+    if video_path is not None and video_path.exists():
+        st = video_path.stat()
+        keys["video_sig"] = {"size": st.st_size, "mtime": int(st.st_mtime)}
     return hashlib.md5(json.dumps(keys, sort_keys=True, default=str).encode()).hexdigest()[:12]
 
 
 def get_camera_data(cfg, videos: dict[str, Path], rdir: Path, force: bool = False) -> dict[str, CameraData]:
     cache = rdir / "cache"
     cache.mkdir(parents=True, exist_ok=True)
-    sig = _signature(cfg)
     out: dict[str, CameraData] = {}
     embedder = None
     for cam, vp in videos.items():
+        sig = _signature(cfg, vp)
         pkl, sigf = cache / f"{cam}.pkl", cache / f"{cam}.sig"
         fresh = pkl.exists() and sigf.exists() and sigf.read_text() == sig and not force
         if fresh:
@@ -92,10 +112,10 @@ def write_outputs(cfg, cams: dict[str, CameraData], tracklets: list[Tracklet], g
     with open(rdir / "tracklets.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["tracklet_id", "camera", "local_id", "segment", "start_frame", "end_frame", "n_obs",
-                    "n_embeddings", "mean_quality", "global_id"])
+                    "n_embeddings", "mean_quality", "global_id", "purity", "confidence"])
         for t, g in zip(tracklets, gids):
             w.writerow([t.tid, t.camera, t.local_id, t.seg, t.start, t.end, t.n, len(t.embs),
-                        f"{t.mean_quality:.3f}", int(g)])
+                        f"{t.mean_quality:.3f}", int(g), f"{t.purity:.3f}", t.confidence])
     with open(rdir / "tracklets.pkl", "wb") as f:
         pickle.dump(tracklets, f, protocol=pickle.HIGHEST_PROTOCOL)
     np.savez_compressed(rdir / "similarity.npz", S=info["S"], gids=gids,
@@ -110,7 +130,11 @@ def write_outputs(cfg, cams: dict[str, CameraData], tracklets: list[Tracklet], g
     summary = dict(
         run=cfg.project.run_name, cameras=list(cams), n_tracklets=len(tracklets), n_identities=len(ids),
         n_identities_multi_camera=sum(1 for v in per_id.values() if len(v["cameras"]) > 1),
-        n_orphan_tracklets=len(info.get("orphans", [])), identities=per_id,
+        n_orphan_tracklets=len(info.get("orphans", [])),
+        confidence_tiers=info.get("tiers", {}),
+        n_uncertain_pairs=len(info.get("uncertain_pairs", [])),
+        uncertain_pairs=info.get("uncertain_pairs", [])[:200],
+        identities=per_id,
         config=dict(association=cfg.association, reid=dict(cfg.reid), tracklets=cfg.tracklets),
     )
     with open(rdir / "summary.json", "w") as f:

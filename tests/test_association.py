@@ -139,3 +139,72 @@ def test_motion_compat_rules():
     assert motion_compat(a, far, 3.0, 1.5) == 0.0
     assert motion_compat(a, late, 3.0, 1.5) == 0.0
     assert motion_compat(a, other_cam, 3.0, 1.5) == 0.0
+
+
+def _make_trk_ext(tid: int, cam: str, cam_idx: int, start: int, n: int, vec: np.ndarray,
+                  color_torso: np.ndarray | None = None, color_legs: np.ndarray | None = None):
+    from cctrack.extract import OCC
+    from cctrack.tracklets import Tracklet
+
+    obs = np.zeros((n, OCC + 1), dtype=np.float32)
+    obs[:, 0] = np.arange(start, start + n)
+    obs[:, 1] = tid
+    obs[:, 2:6] = [100, 100, 150, 240]
+    obs[:, 6] = 0.9
+    embs = np.tile(vec[None, :], (max(4, min(n, 6)), 1))
+    t = Tracklet(
+        tid=tid, camera=cam, cam_idx=cam_idx, local_id=tid, seg=0,
+        obs=obs, embs=embs, emb_q=np.ones(len(embs), np.float32),
+        emb_frames=np.arange(start, start + len(embs)),
+        color_torso=color_torso, color_legs=color_legs,
+    )
+    t.descriptor = vec.astype(np.float32).copy()
+    t.protos = embs.astype(np.float32).copy()
+    return t
+
+
+def test_color_veto_blocks_different_outfits():
+    cfg = load_config(None, ["association.center_mode=none", "association.color_veto_threshold=0.45"])
+    v = np.eye(32, dtype=np.float32)[0]
+    ct1 = np.eye(76, dtype=np.float32)[0]
+    cl1 = np.eye(76, dtype=np.float32)[1]
+    ct2 = np.eye(76, dtype=np.float32)[2]
+    cl2 = np.eye(76, dtype=np.float32)[3]
+    t1 = _make_trk_ext(0, "c0", 0, 0, 20, v, ct1, cl1)
+    t2 = _make_trk_ext(1, "c1", 1, 0, 20, v, ct2, cl2)
+    gids, _ = associate(cfg, [t1, t2])
+    assert len(set(gids.tolist())) == 2
+    assert t1.confidence == "rejected" and t2.confidence == "rejected"
+
+
+def test_ambiguity_margin_defers_borderline_rival():
+    cfg = load_config(None, [
+        "association.center_mode=none",
+        "association.cross_cam_threshold=0.35",
+        "association.confirmed_threshold=0.46",
+        "association.ambiguity_margin=0.05",
+        "association.color_veto_threshold=0.0",
+    ])
+    # Query in cam0; two overlapping rivals in cam1 both near ~0.40 and ~0.38 (< 0.46, diff 0.02 < 0.05)
+    v0 = np.eye(32, dtype=np.float32)[0]
+    v1 = 0.40 * v0 + np.sqrt(1 - 0.40 ** 2) * np.eye(32, dtype=np.float32)[1]
+    v2 = 0.38 * v0 + np.sqrt(1 - 0.38 ** 2) * np.eye(32, dtype=np.float32)[2]
+    t0 = _make_trk_ext(0, "c0", 0, 0, 20, v0)
+    t1 = _make_trk_ext(1, "c1", 1, 0, 20, v1)
+    t2 = _make_trk_ext(2, "c1", 1, 0, 20, v2)
+    gids, info = associate(cfg, [t0, t1, t2])
+    assert len(set(gids.tolist())) == 3
+    assert t0.confidence == "uncertain"
+    assert info["tiers"]["uncertain"] >= 1
+
+
+def test_non_destructive_centering_and_min_pool():
+    cfg = load_config(None, ["association.center_mode=global", "association.min_center_tracklets=8"])
+    ts = [_make_trk_ext(k, f"c{k % 2}", k % 2, 0, 20, np.eye(32, dtype=np.float32)[k]) for k in range(10)]
+    orig_desc = [t.descriptor.copy() for t in ts]
+    g1, info1 = associate(cfg, ts)
+    g2, info2 = associate(cfg, ts)
+    assert np.array_equal(g1, g2)
+    assert np.allclose(info1["S"], info2["S"])
+    for t, d0 in zip(ts, orig_desc):
+        assert np.allclose(t.descriptor, d0)

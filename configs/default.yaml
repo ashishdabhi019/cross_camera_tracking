@@ -12,12 +12,12 @@ project:
 # ---------------- 1. Person detection (YOLO11) ------------------------
 detector:
   weights: yolo11m.pt        # yolo11s.pt / yolo11m.pt / yolo11l.pt / yolo11x.pt (or .engine / .onnx)
-  imgsz: 960                 # larger = better for small/far people, slower
+  imgsz: 640                 # 640 avoids tiny background clutter while keeping hallway recall & 2x speed
   conf: 0.25                 # low conf is OK: tracker + quality filters clean up later
-  iou: 0.6
+  iou: 0.45                  # tighter NMS suppresses duplicate twin boxes on overlapping people
   device: auto               # auto | cpu | cuda:0
   half: true                 # FP16 on GPU
-  vid_stride: 1              # 1 = every frame; 2 = every 2nd frame (faster)
+  vid_stride: 1              # 1 = every frame; 2 = every 2nd frame (e.g. 12.5fps on 25fps CCTV)
   min_box_height: 40         # drop tiny boxes (px, in original frame)
 
 # ---------------- 2. Single-camera tracking ---------------------------
@@ -26,14 +26,15 @@ tracker:
   type: botsort              # botsort | bytetrack   (ultralytics backend only)
   precomputed_dir: data/tracks   # <camera>.txt in MOT format (precomputed backend)
   precomputed_frame_base: 1      # MOT files are 1-based
+  track_buffer_sec: 3.0      # dynamically scaled to (fps / vid_stride); balances doorway ID separation vs fragmentation
   params:
     track_high_thresh: 0.30
     track_low_thresh: 0.10
     new_track_thresh: 0.40
-    track_buffer: 90         # frames a lost track is kept alive (3 s @ 30 fps)
+    track_buffer: 90         # fallback when effective FPS is unavailable
     match_thresh: 0.80
     fuse_score: true
-    gmc_method: sparseOptFlow   # camera-motion compensation; use "none" for fixed CCTV
+    gmc_method: none         # camera-motion compensation; "none" for fixed CCTV
     proximity_thresh: 0.5
     appearance_thresh: 0.25
     with_reid: false         # our own Re-ID is used downstream, keep the tracker light
@@ -41,11 +42,13 @@ tracker:
 # ---------------- 3. Re-ID embeddings ---------------------------------
 reid:
   backend: torchreid         # torchreid | onnx | color_hist (weak fallback, no weights needed)
-  model_name: osnet_x1_0
-  weights: models/osnet_x1_0_msmt17.pt
-  onnx_path: models/osnet_x1_0_msmt17.onnx
+  model_name: osnet_ain_x1_0
+  weights: models/osnet_ain_x1_0_msmt17.pt
+  onnx_path: models/osnet_ain_x1_0_msmt17.onnx
   num_classes: 1041          # classifier size of the MSMT17 checkpoint (head is unused at inference)
   input_size: [256, 128]     # H, W
+  feature_mode: pre_relu_parts  # default | pre_relu_bn | pre_relu_parts (BNNeck + upper/lower parts)
+  part_weight: 0.45          # relative weight of upper & lower half BNNeck embeddings
   flip_tta: true             # average embedding of image + horizontal flip
   camera_white_balance: false  # gray-world colour normalisation per camera before embedding.
                                # Try it when cameras have clearly different colour casts (A/B test it!)
@@ -60,7 +63,7 @@ quality:
   min_height: 64
   min_width: 24
   aspect_range: [1.2, 4.5]   # h / w of a plausible standing/walking person
-  min_conf: 0.40
+  min_conf: 0.45
   border_margin: 3           # px; boxes touching the image border are truncated
   max_occlusion: 0.35        # max fraction of the box covered by another person box
   blur_ref: 120.0            # Laplacian variance regarded as "sharp"
@@ -73,11 +76,17 @@ tracklets:
   min_frames: 10             # shorter tracklets are treated as noise and dropped
   min_embeddings: 2          # tracklets with fewer are handled as "orphans"
   max_prototypes: 12         # temporal-bin prototypes per tracklet
+  dedup:                     # consolidate twin overlapping NMS detections of the same person
+    enabled: true
+    min_iou: 0.22
+    min_sim: 0.48
+    min_overlap_frames: 5
   split:                     # cut a tracker track where the appearance changes abruptly (= ID switch)
     enabled: true
-    threshold: 0.45          # cosine similarity between the two halves below which we split
+    center_for_split: true   # remove global camera/backbone bias before evaluating split cosines
+    threshold: 0.40          # centered cosine similarity between halves below which we split
     min_support: 3           # min embeddings on each side of a cut (over-splitting is cheap: stage 3 re-merges)
-    max_splits: 3
+    max_splits: 4
     cut_at_interactions: false  # (off by default - mixed results in testing) also cut at person-person occlusions (where ID switches happen);
                                 # stage 3 re-links the pieces. A/B test this on your footage.
     interaction_occ: 0.30       # box covered >= this by another person counts as an interaction
@@ -87,12 +96,19 @@ tracklets:
 # ---------------- 6. Cross-camera association ------------------------
 association:
   method: agglomerative      # agglomerative (recommended) | hungarian (baseline)
-  mean_weight: 0.7           # sim = w*cos(mean) + (1-w)*chamfer(prototypes)
-  cross_cam_threshold: 0.62  # merge threshold, tracklets from different cameras
-  same_cam_threshold: 0.55   # merge threshold, same camera (fragment stitching); lower: motion also confirms
-  pair_floor_margin: 0.30    # no merge if ANY member pair is below (threshold - margin); stops chaining
-  max_overlap_frames: 5      # same camera: tracklets overlapping more than this can't be the same person
-  center_embeddings: false   # subtract per-camera mean embedding (helps big domain gaps; risky with few IDs)
+  mean_weight: 0.65          # sim = w*cos(mean) + (1-w)*chamfer(prototypes)
+  cross_cam_threshold: 0.35  # probable/merge threshold across different cameras (centered space)
+  same_cam_threshold: 0.31   # merge threshold, same camera (fragment stitching); lower: motion also confirms
+  confirmed_threshold: 0.46  # high-confidence match tier threshold
+  pair_floor_margin: 0.17    # no merge if ANY member pair is below (threshold - margin); stops chaining
+  ambiguity_margin: 0.03     # borderline (<confirmed) matches must beat rival same-cam candidates by >= this
+  min_cross_frames: 10       # short low-evidence tracks stay unresolved unless strong unambiguous match
+  min_cross_embeddings: 3
+  color_veto_threshold: 0.45 # reject pairs where BOTH torso and legs HSV histograms fall below this
+  max_overlap_frames: 10     # same camera: tracklets overlapping more than this can't be the same person
+  center_mode: global        # global | camera | none (removes shared positive-orthant/backbone bias)
+  min_center_tracklets: 8    # safeguard: do not center tiny pools with too few distinct tracklets
+  center_embeddings: false   # legacy alias: setting true forces center_mode=camera
   spatiotemporal:
     enabled: true
     max_gap_sec: 3.0

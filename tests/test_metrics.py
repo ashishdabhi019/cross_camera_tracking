@@ -105,3 +105,34 @@ def test_obs_to_gt_matching():
     assert (out == 3).all()
     far = M.obs_to_gt(g.frames, g.boxes + 500.0, g)
     assert (far == -1).all()
+
+
+def test_hota_perfect_and_id_switch():
+    import numpy as np
+    from cctrack.evaluation import metrics as M
+    from cctrack.evaluation.gt_io import CamBoxes
+
+    boxes = np.tile(np.array([[10.0, 10.0, 50.0, 90.0]]), (10, 1))
+    frames = np.arange(10)
+    gt0 = CamBoxes(frames=frames, ids=np.ones(10, int), boxes=boxes, conf=np.ones(10))
+    gt1 = CamBoxes(frames=frames, ids=np.ones(10, int), boxes=boxes, conf=np.ones(10))
+
+    # Perfect cross-camera pooled GID
+    per_cam_ok = [
+        (frames, boxes, np.ones(10, int), gt0),
+        (frames, boxes, np.ones(10, int), gt1),
+    ]
+    h_ok = M.hota_pooled(per_cam_ok)
+    assert abs(h_ok["hota"] - 1.0) < 1e-6
+    assert abs(h_ok["deta"] - 1.0) < 1e-6
+    assert abs(h_ok["assa"] - 1.0) < 1e-6
+
+    # Mismatched cross-camera IDs halve global AssA
+    per_cam_bad = [
+        (frames, boxes, np.ones(10, int), gt0),
+        (frames, boxes, np.full(10, 2, int), gt1),
+    ]
+    h_bad = M.hota_pooled(per_cam_bad)
+    assert abs(h_bad["deta"] - 1.0) < 1e-6
+    assert abs(h_bad["assa"] - 0.5) < 1e-6
+    assert abs(h_bad["hota"] - float(np.sqrt(0.5))) < 1e-5

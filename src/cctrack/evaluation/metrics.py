@@ -195,6 +195,110 @@ def idf1_pooled(per_cam: list[tuple[np.ndarray, np.ndarray, np.ndarray, CamBoxes
                 idtp=idtp, idfp=n_pred - idtp, idfn=n_gt - idtp)
 
 
+def hota_pooled(per_cam: list[tuple[np.ndarray, np.ndarray, np.ndarray, CamBoxes]],
+                sparse: bool = False) -> dict:
+    """Pooled HOTA (Higher Order Tracking Accuracy, Luiten et al.) across all cameras.
+
+    Computes DetA, AssA, LocA, and HOTA = sqrt(DetA * AssA) averaged over IoU alphas 0.05..0.95.
+    """
+    alphas = np.round(np.arange(0.05, 1.0, 0.05), 2)
+    gt_ids_all, pred_ids_all = set(), set()
+    frame_data = []
+    for pf, pb, pid, gt in per_cam:
+        frames = eval_frames(gt, sparse)
+        gg, pg = group_by_frame(gt.frames), group_by_frame(pf)
+        for f in frames:
+            gi = gg.get(f, np.array([], int))
+            pi = pg.get(f, np.array([], int))
+            gids_f = gt.ids[gi].astype(int) if len(gi) else np.zeros(0, int)
+            pids_f = pid[pi].astype(int) if len(pi) else np.zeros(0, int)
+            gt_ids_all.update(gids_f.tolist())
+            pred_ids_all.update(pids_f.tolist())
+            iou = iou_matrix(gt.boxes[gi], pb[pi]) if (len(gi) and len(pi)) else np.zeros((len(gi), len(pi)))
+            frame_data.append((gids_f, pids_f, iou))
+
+    if not frame_data or not gt_ids_all:
+        return dict(hota=0.0, deta=0.0, assa=0.0, loca=0.0)
+
+    g_list = sorted(gt_ids_all)
+    p_list = sorted(pred_ids_all)
+    g_map = {g: i for i, g in enumerate(g_list)}
+    p_map = {p: i for i, p in enumerate(p_list)}
+    ng, np_ = len(g_list), len(p_list)
+
+    gt_cnt = np.zeros(ng, dtype=np.float64)
+    pred_cnt = np.zeros(np_, dtype=np.float64)
+    mapped_frames = []
+    for gids_f, pids_f, iou in frame_data:
+        gi_idx = np.array([g_map[int(g)] for g in gids_f], dtype=int) if len(gids_f) else np.zeros(0, int)
+        pi_idx = np.array([p_map[int(p)] for p in pids_f], dtype=int) if len(pids_f) else np.zeros(0, int)
+        if len(gi_idx):
+            np.add.at(gt_cnt, gi_idx, 1)
+        if len(pi_idx):
+            np.add.at(pred_cnt, pi_idx, 1)
+        mapped_frames.append((gi_idx, pi_idx, iou))
+
+    tot_gt = int(gt_cnt.sum())
+    tot_pred = int(pred_cnt.sum())
+    if tot_gt == 0:
+        return dict(hota=0.0, deta=0.0, assa=0.0, loca=0.0)
+
+    det_as, ass_as, loc_as, hotas = [], [], [], []
+    for alpha in alphas:
+        potential = np.zeros((ng, np_), dtype=np.float64)
+        for gi_idx, pi_idx, iou in mapped_frames:
+            if len(gi_idx) and len(pi_idx):
+                aa, bb = np.where(iou >= alpha)
+                if len(aa):
+                    np.add.at(potential, (gi_idx[aa], pi_idx[bb]), 1)
+        denom = gt_cnt[:, None] + pred_cnt[None, :] - potential
+        align = np.where(denom > 0, potential / np.maximum(denom, 1.0), 0.0)
+
+        tpa = np.zeros((ng, np_), dtype=np.float64)
+        tp = 0
+        iou_sum = 0.0
+        for gi_idx, pi_idx, iou in mapped_frames:
+            if not len(gi_idx) or not len(pi_idx):
+                continue
+            valid = iou >= alpha
+            if not valid.any():
+                continue
+            score = np.where(
+                valid,
+                1.0 + 1e-3 * align[gi_idx[:, None], pi_idx[None, :]] + 1e-6 * iou,
+                -1e6,
+            )
+            r, c = linear_sum_assignment(-score)
+            for a, b in zip(r, c):
+                if valid[a, b]:
+                    tpa[gi_idx[a], pi_idx[b]] += 1
+                    tp += 1
+                    iou_sum += float(iou[a, b])
+
+        fn = tot_gt - tp
+        fp = tot_pred - tp
+        deta = _safe_div(tp, tp + fn + fp)
+        loca = _safe_div(iou_sum, tp)
+        if tp > 0:
+            aden = gt_cnt[:, None] + pred_cnt[None, :] - tpa
+            pair_assa = np.where((tpa > 0) & (aden > 0), (tpa * tpa) / np.maximum(aden, 1.0), 0.0)
+            assa = float(pair_assa.sum() / tp)
+        else:
+            assa = 0.0
+        det_as.append(deta)
+        ass_as.append(assa)
+        if tp > 0:
+            loc_as.append(loca)
+        hotas.append(float(np.sqrt(max(deta * assa, 0.0))))
+
+    return dict(
+        hota=float(np.mean(hotas)),
+        deta=float(np.mean(det_as)),
+        assa=float(np.mean(ass_as)),
+        loca=float(np.mean(loc_as)) if loc_as else 0.0,
+    )
+
+
 # ----------------------------------------------------------------------------------------- identity (label based)
 def identity_accuracy(obs_gt: np.ndarray, pred_ids: np.ndarray) -> dict:
     """Detection-agnostic identity score from labelled observations (obs_gt >= 0 only).
