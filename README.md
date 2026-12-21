@@ -4,6 +4,14 @@ Multi-camera person detection, tracking, and cross-camera re-identification (`Tr
 
 Each camera stream runs single-camera detection and tracking independently, filters out blurred or heavily occluded crops, extracts appearance descriptors with `osnet_ain_x1_0`, splits ID-switched tracklets, and assigns consistent Global IDs across cameras using constrained agglomerative clustering.
 
+## Output Footage Showcase (`outputs/showcase/`)
+
+Annotated H.264 (`960x540 @ 6.25 fps`) output videos rendered directly from our `full_2hr` run (`1,695` tracklets -> `432` Global IDs, `61` cross-camera) on the assigned 4-camera reference recordings (~30 minutes per camera, compressed below GitHub's file-size limit):
+
+- **Full ~30-Min Synchronized 4-Camera Mosaics** (`00:00–30:10`): [`mosaic_4cam_00m_10m.mp4`](outputs/showcase/mosaic_4cam_00m_10m.mp4) (`35.57 MB`), [`mosaic_4cam_10m_20m.mp4`](outputs/showcase/mosaic_4cam_10m_20m.mp4) (`35.52 MB`), [`mosaic_4cam_20m_30m.mp4`](outputs/showcase/mosaic_4cam_20m_30m.mp4) (`36.10 MB`)
+- **Per-Camera Annotated Feeds (`00:00–10:00`)**: [`bullpen_camera_1.mp4`](outputs/showcase/annotated/bullpen_camera_1.mp4), [`bullpen_camera_2.mp4`](outputs/showcase/annotated/bullpen_camera_2.mp4), [`entrance_camera_1.mp4`](outputs/showcase/annotated/entrance_camera_1.mp4), [`entrance_camera_2.mp4`](outputs/showcase/annotated/entrance_camera_2.mp4)
+- **Visual Galleries & Metrics**: 61 cross-camera contact sheets in [`outputs/showcase/gallery/`](outputs/showcase/gallery/) (e.g. [`G026.jpg`](outputs/showcase/gallery/G026.jpg), [`G029.jpg`](outputs/showcase/gallery/G029.jpg), [`G023.jpg`](outputs/showcase/gallery/G023.jpg), [`G030.jpg`](outputs/showcase/gallery/G030.jpg)), [`timeline.png`](outputs/showcase/timeline.png), [`similarity_hist.png`](outputs/showcase/similarity_hist.png), [`metrics.md`](outputs/showcase/metrics.md) — see [`outputs/showcase/README.md`](outputs/showcase/README.md) for the full index.
+
 ## Pipeline Overview
 
 1. **Detection & Single-Camera Tracking** (`tracking.py`)
