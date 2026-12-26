@@ -58,7 +58,7 @@ def _resolve_run_dir(run_name: str | None) -> Path:
         cand = (out / Path(run_name).name).resolve()
         if cand.is_dir() and cand.parent == out.resolve():
             return cand
-    for preferred in ("full_2hr_v2", "full_2hr", "first10_improved", "first10", "synthetic_demo"):
+    for preferred in ("full_2hr_v3", "full_2hr_v2", "full_2hr", "first10_improved", "first10", "synthetic_demo"):
         p = out / preferred
         if (p / "summary.json").is_file():
             return p
@@ -872,7 +872,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if parsed.path == "/api/annotate/upload":
                 body = self._read_json_body()
                 added = ann.upload_images(body.get("files") or [])
-                return self._send_json({"ok": True, "added": added})
+                return self._send_json({"ok": True, "added": added, **ann.get_dataset_summary()})
             if parsed.path == "/api/annotate/import_run":
                 body = self._read_json_body()
                 store = get_run_store(run or body.get("run"))
@@ -882,7 +882,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     limit=_safe_int(body.get("limit"), 8),
                     low_conf_first=bool(body.get("low_conf_first", True)),
                 )
-                return self._send_json({"ok": True, "added": added})
+                return self._send_json({"ok": True, "added": added, **ann.get_dataset_summary()})
             if parsed.path == "/api/annotate/save":
                 body = self._read_json_body()
                 rec = ann.save_image_annotations(
@@ -995,6 +995,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._serve_static(path)
         except FileNotFoundError as e:
             return self._send_json({"error": str(e)}, status=404)
+        except ValueError as e:
+            return self._send_json({"error": str(e)}, status=400)
         except BrokenPipeError:
             return
         except Exception as e:

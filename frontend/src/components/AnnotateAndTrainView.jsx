@@ -91,6 +91,8 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
   const fileInputRef = useRef(null);
   const saveTimerRef = useRef(null);
   const loadedImageRef = useRef(null);
+  const boxesRef = useRef([]);
+  const pendingSaveRef = useRef(null);
 
   const fetchState = useCallback(async (keepSelection = true) => {
     try {
@@ -200,19 +202,60 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
     return () => ro.disconnect();
   }, []);
 
-  // Load selected image boxes cleanly & reset zoom/pan/undo
+  const persistSave = useCallback(async (imgId, nextBoxes, nextStatus) => {
+    if (!imgId) return;
+    if (pendingSaveRef.current?.imgId === imgId) pendingSaveRef.current = null;
+    setSaveState('saving');
+    try {
+      const res = await fetch('/api/annotate/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image_id: imgId, boxes: nextBoxes, status: nextStatus }),
+      }).then((r) => r.json());
+      if (res.error) throw new Error(res.error);
+      setWorkspace((prev) => {
+        if (!prev) return prev;
+        const nextImgs = prev.images.map((im) => (im.id === imgId ? res.image : im));
+        return {
+          ...prev,
+          images: nextImgs,
+          ...(res.dataset ? { dataset: res.dataset } : {}),
+          ...(res.known_ids ? { known_ids: res.known_ids } : {}),
+        };
+      });
+      if (res.dataset && onDatasetChanged) onDatasetChanged(res.dataset);
+      setSaveState('saved');
+    } catch (e) {
+      setSaveState('error');
+      toast.error(e.message || 'Autosave request failed', 'Autosave Error');
+    }
+  }, [onDatasetChanged, toast]);
+
+  // Load selected image boxes cleanly, flush any pending autosave first, & reset zoom/pan/undo
   useEffect(() => {
     if (!activeImage) {
+      boxesRef.current = [];
       setBoxes([]);
       setSelectedBoxId(null);
       loadedImageRef.current = null;
       return;
     }
     if (loadedImageRef.current !== activeImage.id) {
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (pendingSaveRef.current && pendingSaveRef.current.imgId !== activeImage.id) {
+        const pending = pendingSaveRef.current;
+        pendingSaveRef.current = null;
+        persistSave(pending.imgId, pending.boxes, pending.status);
+      }
       loadedImageRef.current = activeImage.id;
-      setBoxes(activeImage.boxes || []);
+      const nextBoxes = activeImage.boxes || [];
+      boxesRef.current = nextBoxes;
+      setBoxes(nextBoxes);
       setImgStatus(activeImage.status || 'unlabeled');
-      setSelectedBoxId((activeImage.boxes || [])[0]?.id || null);
+      setSelectedBoxId(nextBoxes[0]?.id || null);
       setUndoStack([]);
       setRedoStack([]);
       setZoom(1);
@@ -220,7 +263,7 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
       setConfirmDelete(false);
       setSaveState('saved');
     }
-  }, [activeImage]);
+  }, [activeImage, persistSave]);
 
   const [runCameras, setRunCameras] = useState([]);
   useEffect(() => {
@@ -251,45 +294,40 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
     return { scale, ox, oy, baseScale };
   }, [activeImage, stageSize, zoom, pan]);
 
-  const persistSave = useCallback(async (imgId, nextBoxes, nextStatus) => {
-    if (!imgId) return;
-    setSaveState('saving');
-    try {
-      const res = await fetch('/api/annotate/save', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ image_id: imgId, boxes: nextBoxes, status: nextStatus }),
-      }).then((r) => r.json());
-      if (res.error) throw new Error(res.error);
-      setWorkspace((prev) => {
-        if (!prev) return prev;
-        const nextImgs = prev.images.map((im) => (im.id === imgId ? res.image : im));
-        return {
-          ...prev,
-          images: nextImgs,
-          ...(res.dataset ? { dataset: res.dataset } : {}),
-          ...(res.known_ids ? { known_ids: res.known_ids } : {}),
-        };
-      });
-      if (res.dataset && onDatasetChanged) onDatasetChanged(res.dataset);
-      setSaveState('saved');
-    } catch (e) {
-      setSaveState('error');
-      toast.error(e.message || 'Autosave request failed', 'Autosave Error');
+  useEffect(() => {
+    boxesRef.current = boxes;
+  }, [boxes]);
+
+  useEffect(() => () => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
     }
-  }, [onDatasetChanged, toast]);
+    if (pendingSaveRef.current) {
+      const p = pendingSaveRef.current;
+      pendingSaveRef.current = null;
+      persistSave(p.imgId, p.boxes, p.status);
+    }
+  }, [persistSave]);
 
   const scheduleAutosave = useCallback((nextBoxes, nextStatus, immediate = false) => {
     if (!activeImage) return;
     const targetStatus = nextStatus ?? (nextBoxes.length > 0 && imgStatus === 'unlabeled' ? 'labeled' : imgStatus);
     if (targetStatus !== imgStatus) setImgStatus(targetStatus);
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
     if (immediate) {
+      pendingSaveRef.current = null;
       persistSave(activeImage.id, nextBoxes, targetStatus);
     } else {
       setSaveState('saving');
       const imgId = activeImage.id;
+      pendingSaveRef.current = { imgId, boxes: nextBoxes, status: targetStatus };
       saveTimerRef.current = setTimeout(() => {
+        saveTimerRef.current = null;
+        pendingSaveRef.current = null;
         persistSave(imgId, nextBoxes, targetStatus);
       }, 320);
     }
@@ -297,30 +335,33 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
 
   const commitBoxes = useCallback((nextBoxes, nextStatus = null, pushUndo = true) => {
     if (pushUndo) {
-      setUndoStack((prev) => [...prev.slice(-39), boxes]);
+      setUndoStack((prev) => [...prev.slice(-39), boxesRef.current]);
       setRedoStack([]);
     }
+    boxesRef.current = nextBoxes;
     setBoxes(nextBoxes);
     scheduleAutosave(nextBoxes, nextStatus, false);
-  }, [boxes, scheduleAutosave]);
+  }, [scheduleAutosave]);
 
   const handleUndo = useCallback(() => {
     if (!undoStack.length) return;
     const prevBoxes = undoStack[undoStack.length - 1];
-    setRedoStack((r) => [...r, boxes]);
+    setRedoStack((r) => [...r, boxesRef.current]);
     setUndoStack((u) => u.slice(0, -1));
+    boxesRef.current = prevBoxes;
     setBoxes(prevBoxes);
     scheduleAutosave(prevBoxes, null, false);
-  }, [undoStack, boxes, scheduleAutosave]);
+  }, [undoStack, scheduleAutosave]);
 
   const handleRedo = useCallback(() => {
     if (!redoStack.length) return;
     const nextBoxes = redoStack[redoStack.length - 1];
-    setUndoStack((u) => [...u, boxes]);
+    setUndoStack((u) => [...u, boxesRef.current]);
     setRedoStack((r) => r.slice(0, -1));
+    boxesRef.current = nextBoxes;
     setBoxes(nextBoxes);
     scheduleAutosave(nextBoxes, null, false);
-  }, [redoStack, boxes, scheduleAutosave]);
+  }, [redoStack, scheduleAutosave]);
 
   const quickKnownIds = useMemo(() => (workspace?.known_ids || []).slice(0, 9), [workspace]);
 
@@ -429,7 +470,8 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
   useEffect(() => {
     const onKeyDown = (e) => {
       const tag = (e.target?.tagName || '').toLowerCase();
-      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return;
+      if ((tag === 'button' || tag === 'a') && (e.key === 'Enter' || e.code === 'Space')) return;
       if (e.code === 'Space') {
         e.preventDefault();
         setSpacePan(true);
@@ -528,6 +570,9 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
 
   const onStageMouseDown = (e) => {
     if (!activeImage) return;
+    if (document.activeElement && ['BUTTON', 'A'].includes(document.activeElement.tagName)) {
+      document.activeElement.blur();
+    }
     if (e.button === 1 || tool === 'pan' || spacePan) {
       e.preventDefault();
       setDragState({ mode: 'pan', startX: e.clientX, startY: e.clientY, origPan: { ...pan } });
@@ -551,6 +596,9 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
 
   const onBoxMouseDown = (e, box, handle = null) => {
     e.stopPropagation();
+    if (document.activeElement && ['BUTTON', 'A'].includes(document.activeElement.tagName)) {
+      document.activeElement.blur();
+    }
     if (tool === 'pan' || spacePan) {
       setDragState({ mode: 'pan', startX: e.clientX, startY: e.clientY, origPan: { ...pan } });
       return;
@@ -604,7 +652,11 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
       const nx1 = Math.max(0, Math.min(W - bw, o.x1 + dx));
       const ny1 = Math.max(0, Math.min(H - bh, o.y1 + dy));
       setDragState((d) => ({ ...d, moved: true }));
-      setBoxes((prev) => prev.map((b) => (b.id === o.id ? { ...b, x1: +nx1.toFixed(1), y1: +ny1.toFixed(1), x2: +(nx1 + bw).toFixed(1), y2: +(ny1 + bh).toFixed(1), source: 'human' } : b)));
+      setBoxes((prev) => {
+        const next = prev.map((b) => (b.id === o.id ? { ...b, x1: +nx1.toFixed(1), y1: +ny1.toFixed(1), x2: +(nx1 + bw).toFixed(1), y2: +(ny1 + bh).toFixed(1), source: 'human' } : b));
+        boxesRef.current = next;
+        return next;
+      });
       return;
     }
     if (dragState.mode === 'resize') {
@@ -615,7 +667,11 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
       if (h.includes('n')) y1 = Math.max(0, Math.min(y2 - 8, o.y1 + dy));
       if (h.includes('s')) y2 = Math.min(H, Math.max(y1 + 8, o.y2 + dy));
       setDragState((d) => ({ ...d, moved: true }));
-      setBoxes((prev) => prev.map((b) => (b.id === o.id ? { ...b, x1: +x1.toFixed(1), y1: +y1.toFixed(1), x2: +x2.toFixed(1), y2: +y2.toFixed(1), source: 'human' } : b)));
+      setBoxes((prev) => {
+        const next = prev.map((b) => (b.id === o.id ? { ...b, x1: +x1.toFixed(1), y1: +y1.toFixed(1), x2: +x2.toFixed(1), y2: +y2.toFixed(1), source: 'human' } : b));
+        boxesRef.current = next;
+        return next;
+      });
     }
   };
 
@@ -638,10 +694,11 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
           conf: 1.0,
           source: 'human',
         };
-        const next = [...boxes, nb];
+        const next = [...boxesRef.current, nb];
         setSelectedBoxId(nb.id);
         setUndoStack((u) => [...u.slice(-39), dragState.snapshot]);
         setRedoStack([]);
+        boxesRef.current = next;
         setBoxes(next);
         scheduleAutosave(next, null, false);
         setTool('select');
@@ -649,7 +706,7 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
     } else if ((dragState.mode === 'move' || dragState.mode === 'resize') && dragState.moved) {
       setUndoStack((u) => [...u.slice(-39), dragState.snapshot]);
       setRedoStack([]);
-      scheduleAutosave(boxes, null, false);
+      scheduleAutosave(boxesRef.current, null, false);
     }
     setDragState(null);
   };
@@ -667,16 +724,26 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
       fr.readAsDataURL(file);
     });
     try {
-      const encoded = await Promise.all(arr.slice(0, 60).map(readAsUrl));
-      const res = await fetch('/api/annotate/upload', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ files: encoded }),
-      }).then((r) => r.json());
-      if (res.error) throw new Error(res.error);
-      toast.success(`Added ${res.added?.length || 0} image(s) to annotation queue.`, 'Images Uploaded');
+      const selectedFiles = arr.slice(0, 60);
+      const allAdded = [];
+      let lastRes = null;
+      for (let i = 0; i < selectedFiles.length; i += 4) {
+        const chunk = await Promise.all(selectedFiles.slice(i, i + 4).map(readAsUrl));
+        const res = await fetch('/api/annotate/upload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ files: chunk }),
+        }).then((r) => r.json());
+        if (res.error) throw new Error(res.error);
+        lastRes = res;
+        if (res.added?.length) allAdded.push(...res.added);
+      }
+      if (lastRes?.dataset && onDatasetChanged) onDatasetChanged(lastRes.dataset);
+      toast.success(`Added ${allAdded.length} image(s) to annotation queue.`, 'Images Uploaded');
+      setFilterStatus('all');
+      setThumbPage(0);
       await fetchState(true);
-      if (res.added?.[0]?.id) setSelectedId(res.added[0].id);
+      if (allAdded[0]?.id) setSelectedId(allAdded[0].id);
     } catch (e) {
       toast.error(e.message || 'Upload failed', 'Upload Error');
     }
@@ -716,10 +783,13 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
       if (res.error) throw new Error(res.error);
       const count = res.added?.length || 0;
       if (count === 0) {
-        toast.warning(`No additional hard frames found in ${run} (frames may already be imported).`, 'No New Frames');
+        toast.warning(`No additional unseen hard frames found in ${run}.`, 'No New Frames');
       } else {
-        toast.info(`Imported ${count} lowest-confidence frame(s) from ${importCam || run} for review.`, 'Hard Frames Imported');
+        toast.info(`Imported ${count} lowest-confidence frame(s) from ${importCam || 'all cameras'} in ${run} for review.`, 'Hard Frames Imported');
+        setFilterStatus('all');
+        setThumbPage(0);
       }
+      if (res.dataset && onDatasetChanged) onDatasetChanged(res.dataset);
       await fetchState(true);
       if (res.added?.[0]?.id) setSelectedId(res.added[0].id);
     } catch (e) {
@@ -800,6 +870,28 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
     }
   };
 
+  const handleDownloadZip = async (fmt) => {
+    try {
+      const resp = await fetch(`/api/annotate/download?format=${encodeURIComponent(fmt)}`);
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(err.error || `Export failed (HTTP ${resp.status})`);
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `opticid_${fmt}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast.success(`Downloaded ${fmt.toUpperCase()} ZIP archive.`, 'ZIP Downloaded');
+    } catch (e) {
+      toast.error(e.message || 'ZIP download failed', 'Download Error');
+    }
+  };
+
   const handleRetrain = async () => {
     try {
       const res = await fetch('/api/annotate/retrain', {
@@ -817,6 +909,11 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
 
   const handleDeleteImage = async () => {
     if (!activeImage) return;
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (pendingSaveRef.current?.imgId === activeImage.id) pendingSaveRef.current = null;
     try {
       const deletedName = activeImage.orig_name || activeImage.filename;
       const res = await fetch('/api/annotate/delete', {
@@ -831,6 +928,8 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
       await fetchState(false);
     } catch (e) {
       toast.error(e.message || 'Failed to delete image', 'Delete Failed');
+    } finally {
+      setConfirmDelete(false);
     }
   };
 
@@ -1040,7 +1139,13 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
                     borderRadius: 2,
                   }}
                 />
-                {showOverlay && boxes.map((b) => {
+                {showOverlay && [...boxes].sort((a, b) => {
+                  if (a.id === selectedBoxId) return 1;
+                  if (b.id === selectedBoxId) return -1;
+                  const areaA = Math.max(1, (a.x2 - a.x1) * (a.y2 - a.y1));
+                  const areaB = Math.max(1, (b.x2 - b.x1) * (b.y2 - b.y1));
+                  return areaB - areaA;
+                }).map((b) => {
                   const isSel = b.id === selectedBoxId;
                   const low = b.source === 'model' && (b.conf ?? 1) < lowConfThresh;
                   const pStyle = low
@@ -1415,12 +1520,12 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
                 <button className="btn btn-sm" onClick={() => handleExport('yolo')}>
                   <Plus size={12} /> Save YOLO Labels
                 </button>
-                <a className="btn btn-sm" href="/api/annotate/download?format=reid" download>
+                <button className="btn btn-sm" onClick={() => handleDownloadZip('reid')}>
                   <Download size={12} /> Re-ID ZIP
-                </a>
-                <a className="btn btn-sm" href="/api/annotate/download?format=yolo" download>
+                </button>
+                <button className="btn btn-sm" onClick={() => handleDownloadZip('yolo')}>
                   <Download size={12} /> YOLO ZIP
-                </a>
+                </button>
               </div>
               {exportInfo && (
                 <div className="card-sub mono">
@@ -1454,21 +1559,28 @@ export function AnnotateAndTrainView({ run, availableCameras = [], onDatasetChan
                 {trainJob?.state === 'running' ? <RefreshCw size={13} className="spin" /> : <Play size={13} />}
                 <span>
                   {trainJob?.state === 'running'
-                    ? `Training Epoch ${trainJob.current_epoch}/${trainJob.epochs}...`
+                    ? (trainJob.current_epoch > 0
+                      ? `Epoch ${trainJob.current_epoch}/${trainJob.epochs}...`
+                      : (trainJob.stage_message || 'Preparing...'))
                     : 'Start Retraining & Test Benchmark'}
                 </span>
               </button>
 
               {trainJob?.state === 'running' && (
-                <div className="progress-track">
-                  <div
-                    className="progress-fill"
-                    style={{
-                      width: `${Math.min(100, Math.round((100 * (trainJob.current_epoch || 0)) / Math.max(trainJob.epochs || 1, 1)))}%`,
-                      background: 'var(--c-emerald)',
-                    }}
-                  />
-                </div>
+                <>
+                  <div className="progress-track">
+                    <div
+                      className="progress-fill"
+                      style={{
+                        width: `${Math.min(100, Math.round((100 * (trainJob.current_epoch || 0)) / Math.max(trainJob.epochs || 1, 1)))}%`,
+                        background: 'var(--c-emerald)',
+                      }}
+                    />
+                  </div>
+                  {trainJob.stage_message && (
+                    <div className="card-sub mono" style={{ fontSize: 11 }}>{trainJob.stage_message}</div>
+                  )}
+                </>
               )}
 
               {(trainJob?.history?.length > 0 || ds?.training_history?.length > 0) && (() => {

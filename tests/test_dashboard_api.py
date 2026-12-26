@@ -285,3 +285,199 @@ def test_dashboard_api_endpoints_and_security(tmp_path, monkeypatch):
         assert st == 200 and json.loads(dlt)["ok"] is True
     finally:
         api._RUN_CACHE.clear()
+        annotate_mod._clear_prelabel_cache()
+
+
+def test_annotation_regression_fixes(tmp_path, monkeypatch):
+    import base64
+    from PIL import Image
+    from cctrack import annotate as annotate_mod
+    from cctrack import dashboard_api as api
+    from cctrack import reid as reid_mod
+    from cctrack import trainer as trainer_mod
+
+    monkeypatch.setattr(api, "ROOT", tmp_path)
+    monkeypatch.setattr(annotate_mod, "ROOT", tmp_path)
+    api._RUN_CACHE.clear()
+    annotate_mod._clear_prelabel_cache()
+
+    try:
+        # 1. Empty export ZIP returns HTTP 400 JSON instead of broken 22-byte archive
+        st, _, err_body = _dispatch(api.DashboardHandler, "GET", "/api/annotate/download?format=reid")
+        assert st == 400 and "error" in json.loads(err_body)
+
+        # 2. EXIF Orientation=6 upload normalizes pixel dimensions (40x60 -> 60x40)
+        raw_im = Image.new("RGB", (40, 60), color=(120, 150, 180))
+        exif = raw_im.getexif()
+        exif[274] = 6
+        bio = io.BytesIO()
+        raw_im.save(bio, format="JPEG", exif=exif)
+        b64_exif = "data:image/jpeg;base64," + base64.b64encode(bio.getvalue()).decode("ascii")
+        st, _, up = _dispatch(
+            api.DashboardHandler, "POST", "/api/annotate/upload",
+            json.dumps({"files": [{"filename": "rotated.jpg", "data_url": b64_exif}]}).encode(),
+        )
+        up_j = json.loads(up)
+        assert st == 200 and len(up_j["added"]) == 1 and "dataset" in up_j and "known_ids" in up_j
+        assert up_j["added"][0]["width"] == 60 and up_j["added"][0]["height"] == 40
+        saved_disk = tmp_path / "data" / "annotations" / "images" / up_j["added"][0]["filename"]
+        with Image.open(saved_disk) as check_im:
+            assert check_im.size == (60, 40)
+
+        # 3. Repeat import_run pulls unseen frames round-robin across cameras
+        out_dir = tmp_path / "outputs" / "multi_run"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        vid_dir = tmp_path / "data" / "videos"
+        vid_dir.mkdir(parents=True, exist_ok=True)
+        cams = ("bullpen_camera_1", "entrance_camera_2")
+        for cam in cams:
+            vw = cv2.VideoWriter(str(vid_dir / f"{cam}.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (160, 160))
+            for k in range(60):
+                vw.write(np.full((160, 160, 3), (k * 3) % 255, dtype=np.uint8))
+            vw.release()
+        with open(out_dir / "tracks.csv", "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["camera", "frame", "time_sec", "local_id", "tracklet_id", "global_id", "x1", "y1", "x2", "y2", "conf"])
+            for tid, cam in enumerate(cams):
+                for fr in (0, 25, 50):
+                    w.writerow([cam, fr, f"{fr/25:.3f}", tid + 1, tid, tid + 1, 10, 10, 50, 130, 0.35 + 0.01 * fr])
+        with open(out_dir / "tracklets.csv", "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["tracklet_id", "camera", "local_id", "segment", "start_frame", "end_frame",
+                        "n_obs", "n_embeddings", "mean_quality", "global_id", "purity", "confidence"])
+            for tid, cam in enumerate(cams):
+                w.writerow([tid, cam, tid + 1, 0, 0, 50, 3, 3, 0.9, tid + 1, 0.99, "confirmed"])
+        (out_dir / "summary.json").write_text(json.dumps({"run": "multi_run", "cameras": list(cams), "config": {}}))
+
+        st, _, imp1 = _dispatch(
+            api.DashboardHandler, "POST", "/api/annotate/import_run?run=multi_run",
+            json.dumps({"limit": 2}).encode(),
+        )
+        j1 = json.loads(imp1)
+        assert st == 200 and len(j1["added"]) == 2
+        assert {it["camera"] for it in j1["added"]} == set(cams)
+
+        st, _, imp2 = _dispatch(
+            api.DashboardHandler, "POST", "/api/annotate/import_run?run=multi_run",
+            json.dumps({"limit": 2}).encode(),
+        )
+        j2 = json.loads(imp2)
+        assert st == 200 and len(j2["added"]) == 2
+        assert {it["camera"] for it in j2["added"]} == set(cams)
+        assert {it["id"] for it in j2["added"]}.isdisjoint({it["id"] for it in j1["added"]})
+
+        # 4. Prelabel preserves human edits and enforces unique 1-to-1 IDs per frame
+        for idx_id in range(1, 5):
+            d = tmp_path / "data" / "datasets" / "reid_train" / f"id_{idx_id:04d}"
+            d.mkdir(parents=True, exist_ok=True)
+            crop = np.full((64, 32, 3), idx_id * 50, dtype=np.uint8)
+            cv2.imwrite(str(d / f"id_{idx_id:04d}_c0_{idx_id}.jpg"), crop)
+        (tmp_path / "models").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "models" / "osnet_ain_finetuned.pt").write_bytes(b"stub")
+
+        im160 = np.full((160, 160, 3), 25, dtype=np.uint8)
+        ok, enc160 = cv2.imencode(".jpg", im160)
+        assert ok
+        b64_160 = "data:image/jpeg;base64," + base64.b64encode(enc160.tobytes()).decode("ascii")
+        st, _, up2 = _dispatch(
+            api.DashboardHandler, "POST", "/api/annotate/upload",
+            json.dumps({"files": [
+                {"filename": "human_keep.jpg", "data_url": b64_160},
+                {"filename": "two_people.jpg", "data_url": b64_160},
+            ]}).encode(),
+        )
+        added2 = json.loads(up2)["added"]
+        keep_id, dup_check_id = added2[0]["id"], added2[1]["id"]
+
+        st, _, _ = _dispatch(
+            api.DashboardHandler, "POST", "/api/annotate/save",
+            json.dumps({
+                "image_id": keep_id,
+                "status": "labeled",
+                "boxes": [{"x1": 10, "y1": 10, "x2": 45, "y2": 130, "label": "person", "person_id": "id_human", "conf": 1.0, "source": "human"}],
+            }).encode(),
+        )
+        assert st == 200
+
+        class _FakeTensor:
+            def __init__(self, arr): self._arr = arr
+            def cpu(self): return self
+            def numpy(self): return self._arr
+        class _FakeBoxes:
+            xyxy = _FakeTensor(np.array([[11.0, 11.0, 46.0, 131.0], [80.0, 10.0, 120.0, 130.0]], dtype=np.float32))
+            conf = _FakeTensor(np.array([0.85, 0.88], dtype=np.float32))
+            def __len__(self): return 2
+        class _FakeYOLO2:
+            def __init__(self, *_a, **_k): pass
+            def predict(self, *_a, **_k):
+                return [types.SimpleNamespace(boxes=_FakeBoxes())]
+        class _FakeEmbedder:
+            def __init__(self, *_a, **_k): pass
+            def embed(self, crops):
+                out = []
+                for cr in crops:
+                    mean_val = float(cr.mean())
+                    if mean_val > 40.0:
+                        idx = max(0, min(3, int(round(mean_val / 50.0)) - 1))
+                        vec = np.zeros(8, dtype=np.float32)
+                        vec[idx] = 1.0
+                    else:
+                        # Query crops match id_0001 strongly so two crops in one frame compete for id_0001
+                        vec = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+                    out.append(vec)
+                return np.stack(out, axis=0)
+
+        orig_ultra = sys.modules.get("ultralytics")
+        orig_embed = reid_mod.TorchReIDEmbedder
+        sys.modules["ultralytics"] = types.SimpleNamespace(YOLO=_FakeYOLO2)
+        monkeypatch.setattr(reid_mod, "TorchReIDEmbedder", _FakeEmbedder)
+        try:
+            st, _, pre = _dispatch(
+                api.DashboardHandler, "POST", "/api/annotate/prelabel",
+                json.dumps({"image_ids": [keep_id, dup_check_id], "match_reid": True}).encode(),
+            )
+            assert st == 200
+            upd = {im["id"]: im for im in json.loads(pre)["updated"]}
+            keep_boxes = upd[keep_id]["boxes"]
+            assert any(b["person_id"] == "id_human" and b["source"] == "human" for b in keep_boxes)
+            assert len(keep_boxes) == 2
+
+            dup_pids = [b["person_id"] for b in upd[dup_check_id]["boxes"] if b.get("person_id")]
+            assert len(dup_pids) == len(set(dup_pids))
+        finally:
+            if orig_ultra is not None:
+                sys.modules["ultralytics"] = orig_ultra
+            else:
+                sys.modules.pop("ultralytics", None)
+            monkeypatch.setattr(reid_mod, "TorchReIDEmbedder", orig_embed)
+
+        # 5. Export preserves _c<cam>_ for Re-ID and multi-class names for YOLO
+        ec2_id = next(it["id"] for it in j1["added"] if it["camera"] == "entrance_camera_2")
+        _dispatch(
+            api.DashboardHandler, "POST", "/api/annotate/save",
+            json.dumps({
+                "image_id": ec2_id,
+                "status": "reviewed",
+                "boxes": [
+                    {"x1": 10, "y1": 10, "x2": 50, "y2": 130, "label": "person", "person_id": "id_alpha", "conf": 1.0},
+                    {"x1": 70, "y1": 10, "x2": 110, "y2": 130, "label": "staff", "person_id": "id_beta", "conf": 1.0},
+                ],
+            }).encode(),
+        )
+        st, _, ex_r = _dispatch(api.DashboardHandler, "POST", "/api/annotate/export", json.dumps({"format": "reid"}).encode())
+        assert st == 200 and json.loads(ex_r)["export"]["crops"] >= 1
+        alpha_files = list((tmp_path / "data" / "datasets" / "reid_annotated" / "id_alpha").glob("*.jpg"))
+        assert len(alpha_files) == 1 and "_c3_" in alpha_files[0].name
+        assert trainer_mod._CAM_RE.search(alpha_files[0].name) is not None
+
+        st, _, ex_y = _dispatch(api.DashboardHandler, "POST", "/api/annotate/export", json.dumps({"format": "yolo"}).encode())
+        ex_yj = json.loads(ex_y)
+        assert st == 200 and ex_yj["export"]["boxes"] >= 2
+        assert ex_yj["export"]["classes"] == ["person", "staff"]
+        data_yaml = (tmp_path / "data" / "datasets" / "yolo_annotated" / "data.yaml").read_text()
+        assert "0: person" in data_yaml and "1: staff" in data_yaml
+        label_files = list((tmp_path / "data" / "datasets" / "yolo_annotated" / "labels").glob("*.txt"))
+        assert label_files and any(ln.startswith("1 ") for lf in label_files for ln in lf.read_text().splitlines())
+    finally:
+        api._RUN_CACHE.clear()
+        annotate_mod._clear_prelabel_cache()
