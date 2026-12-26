@@ -130,16 +130,27 @@ def pairwise_similarity(tracklets: list[Tracklet], mean_weight: float = 0.7) -> 
 
 
 def forbid_matrix(tracklets: list[Tracklet], max_overlap_frames: int) -> np.ndarray:
-    """True where two tracklets can't be the same person (same camera, overlapping in time)."""
+    """True where two tracklets can't be the same person (same camera, co-occurring > max_overlap_frames)."""
     n = len(tracklets)
     F = np.zeros((n, n), dtype=bool)
     cams = np.array([t.cam_idx for t in tracklets])
     st = np.array([t.start for t in tracklets])
     en = np.array([t.end for t in tracklets])
+    obs_fr = [t.obs[:, 0].astype(int) if len(t.obs) else np.empty(0, dtype=int) for t in tracklets]
     for i in range(n):
         same = cams == cams[i]
         overlap = np.minimum(en[i], en) - np.maximum(st[i], st) + 1
-        F[i] = same & (overlap > max_overlap_frames)
+        cand = np.where(same & (overlap > max_overlap_frames))[0]
+        for j in cand:
+            if j <= i:
+                continue
+            co = (
+                int(np.intersect1d(obs_fr[i], obs_fr[j]).size)
+                if (len(obs_fr[i]) and len(obs_fr[j]))
+                else int(overlap[j])
+            )
+            if co > max_overlap_frames:
+                F[i, j] = F[j, i] = True
     np.fill_diagonal(F, True)
     return F
 
@@ -193,7 +204,17 @@ def threshold_offsets(tracklets: list[Tracklet], acfg) -> np.ndarray:
     """Shift pair similarities so that a single threshold (= cross_cam_threshold) applies."""
     cams = np.array([t.cam_idx for t in tracklets])
     same = cams[:, None] == cams[None, :]
-    return np.where(same, acfg.cross_cam_threshold - acfg.same_cam_threshold, 0.0)
+    long_thr = float(getattr(acfg, "same_cam_long_threshold", acfg.same_cam_threshold))
+    max_gap = float(getattr(acfg, "same_cam_stitch_gap_sec", 0.0))
+    if max_gap > 0.0 and len(tracklets) > 1 and long_thr != float(acfg.same_cam_threshold):
+        st = np.array([t.start for t in tracklets], dtype=np.float64)
+        en = np.array([t.end for t in tracklets], dtype=np.float64)
+        fps = np.array([max(float(t.fps), 1.0) for t in tracklets], dtype=np.float64)
+        gap_s = np.maximum(0.0, np.maximum(st[:, None] - en[None, :], st[None, :] - en[:, None])) / np.maximum(fps[:, None], 1.0)
+        sc_thr = np.where(gap_s <= max_gap, float(acfg.same_cam_threshold), long_thr)
+    else:
+        sc_thr = float(acfg.same_cam_threshold)
+    return np.where(same, float(acfg.cross_cam_threshold) - sc_thr, 0.0)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -201,7 +222,13 @@ def constrained_average_linkage(sim: np.ndarray, forbid: np.ndarray, threshold: 
                                 floor: float = -np.inf, ambiguity_margin: float = 0.0,
                                 confirmed_threshold: float = np.inf,
                                 ambiguous_out: list[tuple[int, int, float]] | None = None,
-                                weights: np.ndarray | None = None) -> np.ndarray:
+                                weights: np.ndarray | None = None,
+                                obs_counts: np.ndarray | None = None,
+                                emb_counts: np.ndarray | None = None,
+                                cam_idx: np.ndarray | None = None,
+                                min_cross_frames: int = 0,
+                                min_cross_embeddings: int = 0,
+                                floor_relax_margin: float = 0.0) -> np.ndarray:
     """Greedy agglomerative clustering, evidence-weighted average linkage, with cannot-link rules.
 
     Merges the most similar pair of clusters while: avg similarity >= threshold, no cannot-link
@@ -212,13 +239,37 @@ def constrained_average_linkage(sim: np.ndarray, forbid: np.ndarray, threshold: 
     n = len(sim)
     avg = sim.astype(np.float64).copy()
     mn = avg.copy()
+    mx = avg.copy()
     forb = forbid.copy()
     np.fill_diagonal(forb, True)
     size = np.ones(n, dtype=np.float64) if weights is None else np.maximum(np.asarray(weights, dtype=np.float64), 1e-3).copy()
+    check_short = (
+        obs_counts is not None
+        and emb_counts is not None
+        and cam_idx is not None
+        and (min_cross_frames > 0 or min_cross_embeddings > 0)
+    )
+    if check_short:
+        c_obs = np.asarray(obs_counts, dtype=np.int64).copy()
+        c_emb = np.asarray(emb_counts, dtype=np.int64).copy()
+        c_arr = np.asarray(cam_idx, dtype=np.int64)
+        same_cam = (c_arr[:, None] == c_arr[None, :]).copy()
     labels = np.arange(n)
     alive = np.ones(n, dtype=bool)
+    relax = float(max(0.0, floor_relax_margin))
     while True:
-        cand = np.where(forb | (mn < floor), -np.inf, avg)
+        if relax > 0.0 and np.isfinite(confirmed_threshold) and np.isfinite(floor):
+            eff_floor = np.where((avg >= confirmed_threshold) & (mx >= confirmed_threshold + 0.06), floor - relax, floor)
+            blocked = forb | (mn < eff_floor)
+        else:
+            blocked = forb | (mn < floor)
+        if check_short:
+            low_ev = (
+                (np.minimum(c_obs[:, None], c_obs[None, :]) < min_cross_frames)
+                | (np.minimum(c_emb[:, None], c_emb[None, :]) < min_cross_embeddings)
+            )
+            blocked = blocked | ((~same_cam) & low_ev & (avg < confirmed_threshold))
+        cand = np.where(blocked, -np.inf, avg)
         flat = int(np.argmax(cand))
         i, j = divmod(flat, n)
         best = float(cand[i, j])
@@ -251,12 +302,19 @@ def constrained_average_linkage(sim: np.ndarray, forbid: np.ndarray, threshold: 
         avg[i, :], avg[:, i] = new, new
         m = np.minimum(mn[i], mn[j])
         mn[i, :], mn[:, i] = m, m
+        mmx = np.maximum(mx[i], mx[j])
+        mx[i, :], mx[:, i] = mmx, mmx
         f = forb[i] | forb[j]
         forb[i, :], forb[:, i] = f, f
         forb[i, i] = True
         forb[j, :], forb[:, j] = True, True
         alive[j] = False
         size[i] = ni + nj
+        if check_short:
+            c_obs[i] += c_obs[j]
+            c_emb[i] += c_emb[j]
+            sc = same_cam[i] & same_cam[j]
+            same_cam[i, :], same_cam[:, i] = sc, sc
         labels[labels == j] = i
     return labels
 
@@ -322,7 +380,12 @@ def _attach_orphans(labels: np.ndarray, tracklets: list[Tracklet], orphans: list
                 for k in np.where(labels == labels[j])[0] if k != o)
             if conflict:
                 continue
-            app = float(t.descriptor @ u.descriptor) if (t.has_embedding and u.has_embedding) else None
+            if t.has_embedding:
+                em_mems = [src[k].descriptor for k in np.where(labels == labels[j])[0]
+                           if k != o and src[k].has_embedding]
+                app = float(max(t.descriptor @ d for d in em_mems)) if em_mems else None
+            else:
+                app = None
             if app is not None and app < acfg.orphan_min_sim:
                 continue
             cands.append((m + (app if app is not None else 0.0), j))
@@ -421,6 +484,34 @@ def _assign_confidences(tracklets: list[Tracklet], gids: np.ndarray, S: np.ndarr
     return tiers, uncertain_pairs
 
 
+def _apply_csls(S: np.ndarray, tracklets: list[Tracklet], forbid_all: np.ndarray,
+                emb_idx: np.ndarray, alpha: float, top_k: int) -> np.ndarray:
+    """Apply Cross-Domain Similarity Local Scaling to suppress generic clothing hubs."""
+    if alpha <= 0.0 or len(emb_idx) < 4 or top_k < 1:
+        return S
+    S_out = S.copy()
+    sub = S_out[np.ix_(emb_idx, emb_idx)]
+    ec = np.array([tracklets[i].cam_idx for i in emb_idx], dtype=int)
+    if len(np.unique(ec)) < 2:
+        return S
+    ef = forbid_all[np.ix_(emb_idx, emb_idx)]
+    hub = np.zeros(len(emb_idx), dtype=np.float64)
+    has_hub = np.zeros(len(emb_idx), dtype=bool)
+    for ii in range(len(emb_idx)):
+        mask = (ec != ec[ii]) & (~ef[ii]) & (sub[ii] > NEG / 2)
+        if not np.any(mask):
+            continue
+        vals = np.sort(sub[ii, mask])[::-1][:top_k]
+        hub[ii] = float(vals.mean())
+        has_hub[ii] = True
+    if not np.any(has_hub):
+        return S
+    mu_h = float(hub[has_hub].mean())
+    delta = np.where(has_hub, hub - mu_h, 0.0)
+    S_out[np.ix_(emb_idx, emb_idx)] = sub - alpha * 0.5 * (delta[:, None] + delta[None, :])
+    return S_out
+
+
 def associate(cfg, tracklets: list[Tracklet]) -> tuple[np.ndarray, dict]:
     """Return (global_id per tracklet [1-based], info dict with the similarity matrices)."""
     a = cfg.association
@@ -432,7 +523,6 @@ def associate(cfg, tracklets: list[Tracklet]) -> tuple[np.ndarray, dict]:
     S = pairwise_similarity(views, a.mean_weight)
     B = spatiotemporal_bonus(tracklets, a)
     off = threshold_offsets(tracklets, a)
-    S_adj = np.where(S > NEG / 2, S + B + off, NEG)
 
     thr = float(a.cross_cam_threshold)
     conf_thr = max(float(getattr(a, "confirmed_threshold", 0.46)), thr)
@@ -440,14 +530,21 @@ def associate(cfg, tracklets: list[Tracklet]) -> tuple[np.ndarray, dict]:
     veto_thr = float(getattr(a, "color_veto_threshold", 0.45))
     min_cross_frames = int(getattr(a, "min_cross_frames", 15))
     min_cross_embs = int(getattr(a, "min_cross_embeddings", 3))
+    csls_alpha = float(getattr(a, "csls_alpha", 0.0))
+    csls_k = int(getattr(a, "csls_k", 8))
+    min_center = int(getattr(a, "min_center_tracklets", 8))
 
     forbid = forbid_matrix(tracklets, a.max_overlap_frames)
     color_veto = _color_veto_matrix(tracklets, veto_thr)
-    short_forbid = _short_cross_forbid(tracklets, S, min_cross_frames, min_cross_embs, conf_thr)
-    forbid_all = forbid | color_veto | short_forbid
+    forbid_all = forbid | color_veto
 
     emb_idx = np.array([i for i, t in enumerate(tracklets)
                         if t.has_embedding and len(t.embs) >= cfg.tracklets.min_embeddings], dtype=int)
+    if csls_alpha > 0.0 and len(emb_idx) >= max(4, min_center):
+        S = _apply_csls(S, tracklets, forbid_all, emb_idx, csls_alpha, csls_k)
+
+    S_adj = np.where(S > NEG / 2, S + B + off, NEG)
+    short_forbid = _short_cross_forbid(tracklets, S, min_cross_frames, min_cross_embs, conf_thr)
     emb_set = set(emb_idx.tolist())
     orphans = [i for i in range(n) if i not in emb_set]
     labels = -np.ones(n, dtype=int)
@@ -456,8 +553,11 @@ def associate(cfg, tracklets: list[Tracklet]) -> tuple[np.ndarray, dict]:
     if len(emb_idx):
         sub = S_adj[np.ix_(emb_idx, emb_idx)]
         fsub = forbid_all[np.ix_(emb_idx, emb_idx)]
+        cams_sub = np.array([tracklets[i].cam_idx for i in emb_idx], dtype=int)
         if a.method == "agglomerative":
             wts = np.array([np.sqrt(max(len(tracklets[i].embs), 1)) for i in emb_idx], dtype=np.float64)
+            obs_sub = np.array([tracklets[i].n for i in emb_idx], dtype=int)
+            emb_sub = np.array([len(tracklets[i].embs) for i in emb_idx], dtype=int)
             lab = constrained_average_linkage(
                 sub, fsub, thr,
                 floor=thr - a.pair_floor_margin,
@@ -465,10 +565,16 @@ def associate(cfg, tracklets: list[Tracklet]) -> tuple[np.ndarray, dict]:
                 confirmed_threshold=conf_thr,
                 ambiguous_out=ambiguous_raw,
                 weights=wts,
+                obs_counts=obs_sub,
+                emb_counts=emb_sub,
+                cam_idx=cams_sub,
+                min_cross_frames=min_cross_frames,
+                min_cross_embeddings=min_cross_embs,
+                floor_relax_margin=float(getattr(a, "floor_relax_margin", 0.0)),
             )
         elif a.method == "hungarian":
-            cams = np.array([tracklets[i].cam_idx for i in emb_idx])
-            lab = sequential_hungarian(sub, fsub, cams, thr)
+            fsub_h = (forbid_all | short_forbid)[np.ix_(emb_idx, emb_idx)]
+            lab = sequential_hungarian(sub, fsub_h, cams_sub, thr)
         else:
             raise ValueError(f"unknown association.method: {a.method}")
         labels[emb_idx] = lab

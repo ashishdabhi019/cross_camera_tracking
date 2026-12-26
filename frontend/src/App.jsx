@@ -1,25 +1,32 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle, BarChart3, Camera, Check, ChevronDown, Clock, Cpu, Film,
-  GitCompareArrows, LayoutDashboard, LayoutGrid, Menu, RefreshCw, Users, Waypoints,
+  AlertTriangle, BarChart3, Check, ChevronDown, Clock, Cpu, Film,
+  GitCompareArrows, LayoutDashboard, LayoutGrid, Menu, Moon, PanelLeftClose,
+  Pencil, PenTool, RefreshCw, Sun, Users, X,
 } from 'lucide-react';
+import { LuVideo } from 'react-icons/lu';
 import {
   AnalyticsView, HistoryView, IdentitiesView, MismatchesView,
   OverviewView, SystemView, TransitionsView,
 } from './components/AnalysisViews.jsx';
+import { AnnotateAndTrainView } from './components/AnnotateAndTrainView.jsx';
+import { ToastProvider, useToast } from './components/Toast.jsx';
 import { GalleryView, LiveMonitoringView, VideoViewerView } from './components/VideoAndLiveViews.jsx';
 
+const LiveNavIcon = ({ size }) => <LuVideo size={size} />;
+
 const SECTIONS = [
-  { id: 'overview', group: 'Workspace', label: 'Overview', icon: LayoutDashboard, desc: 'Global summary, confidence tiers, and camera outputs' },
-  { id: 'live', group: 'Workspace', label: 'Live Camera Monitoring', icon: Camera, desc: 'Multi-camera streams, live bounding boxes, and frame inspector' },
-  { id: 'identities', group: 'Identity Tracking', label: 'Global Person Identities', icon: Users, desc: 'Cross-camera person registry, local track IDs, and reviews' },
-  { id: 'transitions', group: 'Identity Tracking', label: 'Cross-Camera History', icon: GitCompareArrows, desc: 'Camera transition matrix, timeline, and movement logs' },
-  { id: 'gallery', group: 'Identity Tracking', label: 'Detection Gallery', icon: LayoutGrid, desc: 'Appearance snapshots and rendered multi-camera sheets' },
-  { id: 'videos', group: 'Identity Tracking', label: 'Annotated Video Viewer', icon: Film, desc: 'Frame-accurate video scrubber with toggleable ID overlays' },
-  { id: 'mismatches', group: 'Identity Tracking', label: 'Identity Mismatch Analysis', icon: AlertTriangle, desc: 'Uncertain pairs, ambiguity deferrals, and low-purity tracks' },
-  { id: 'analytics', group: 'Evaluation & System', label: 'Analytics', icon: BarChart3, desc: 'Similarity distributions, activity curves, and GT accuracy' },
-  { id: 'history', group: 'Evaluation & System', label: 'Local History', icon: Clock, desc: 'Saved pipeline runs and configuration audit' },
-  { id: 'system', group: 'Evaluation & System', label: 'System Performance', icon: Cpu, desc: 'CPU, memory, disk telemetry, weights, and cache inventory' },
+  { id: 'overview', group: 'Workspace', label: 'Overview', icon: LayoutDashboard },
+  { id: 'live', group: 'Workspace', label: 'Live Camera Monitoring', icon: LiveNavIcon },
+  { id: 'annotate', group: 'Workspace', label: 'Annotate & Retrain', icon: PenTool },
+  { id: 'identities', group: 'Identity Tracking', label: 'Global Person Identities', icon: Users },
+  { id: 'transitions', group: 'Identity Tracking', label: 'Cross-Camera History', icon: GitCompareArrows },
+  { id: 'gallery', group: 'Identity Tracking', label: 'Detection Gallery', icon: LayoutGrid },
+  { id: 'videos', group: 'Identity Tracking', label: 'Annotated Video Viewer', icon: Film },
+  { id: 'mismatches', group: 'Identity Tracking', label: 'Identity Mismatch Analysis', icon: AlertTriangle },
+  { id: 'analytics', group: 'Evaluation & System', label: 'Analytics', icon: BarChart3 },
+  { id: 'history', group: 'Evaluation & System', label: 'Local History', icon: Clock },
+  { id: 'system', group: 'Evaluation & System', label: 'System Performance', icon: Cpu },
 ];
 
 function RunSelector({ runs, value, onChange, loading }) {
@@ -104,24 +111,201 @@ function RunSelector({ runs, value, onChange, loading }) {
   );
 }
 
-export default function App() {
+function initialsFromName(name) {
+  const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'OP';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+function SidebarFooterCard({ toast, collapsed, onExpand }) {
+  const [profile, setProfile] = useState(() => {
+    try {
+      const raw = localStorage.getItem('opticid_operator_profile_v2');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.name) {
+          return { name: String(parsed.name), role: String(parsed.role || 'Operator') };
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return { name: 'User 1', role: 'Operator' };
+  });
+  const [editing, setEditing] = useState(false);
+  const [draftName, setDraftName] = useState(profile.name);
+  const [draftRole, setDraftRole] = useState(profile.role);
+
+  const saveProfile = (e) => {
+    e.preventDefault();
+    const next = {
+      name: draftName.trim() || 'User 1',
+      role: draftRole.trim() || 'Operator',
+    };
+    setProfile(next);
+    try {
+      localStorage.setItem('opticid_operator_profile_v2', JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+    setEditing(false);
+    toast.success(`Updated profile to ${next.name} (${next.role}).`, 'User Profile');
+  };
+
+  return (
+    <div className="sidebar-footer">
+      <div className="sidebar-user-card">
+        {!collapsed && editing ? (
+          <form onSubmit={saveProfile} className="sidebar-user-edit">
+            <input
+              className="input"
+              value={draftName}
+              onChange={(e) => setDraftName(e.target.value)}
+              placeholder="User name"
+              aria-label="User name"
+              style={{ height: 26, fontSize: 12, padding: '0 8px' }}
+              autoFocus
+            />
+            <input
+              className="input"
+              value={draftRole}
+              onChange={(e) => setDraftRole(e.target.value)}
+              placeholder="Role"
+              aria-label="User role"
+              style={{ height: 26, fontSize: 11, padding: '0 8px' }}
+            />
+            <div style={{ display: 'flex', gap: 5, justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}
+                onClick={() => {
+                  setDraftName(profile.name);
+                  setDraftRole(profile.role);
+                  setEditing(false);
+                }}
+              >
+                <X size={10} /> Cancel
+              </button>
+              <button type="submit" className="btn btn-primary btn-sm" style={{ height: 22, padding: '0 7px', fontSize: 10.5 }}>
+                <Check size={10} /> Save
+              </button>
+            </div>
+          </form>
+        ) : (
+          <div className="sidebar-user-row">
+            <div
+              className="sidebar-avatar"
+              title={`${profile.name} · ${profile.role}`}
+              onClick={collapsed ? onExpand : undefined}
+            >
+              {initialsFromName(profile.name)}
+            </div>
+            <div className="sidebar-user-meta">
+              <div className="sidebar-user-name">{profile.name}</div>
+              <div className="sidebar-user-role">{profile.role}</div>
+            </div>
+            <button
+              type="button"
+              className="sidebar-user-edit-btn"
+              onClick={() => {
+                setDraftName(profile.name);
+                setDraftRole(profile.role);
+                setEditing(true);
+              }}
+              title="Edit user name and role"
+              aria-label="Edit user name and role"
+            >
+              <Pencil size={11} />
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function AppShell() {
+  const toast = useToast();
+  const [theme, setTheme] = useState(() => {
+    try {
+      const saved = localStorage.getItem('tracegrid_theme');
+      if (saved === 'dark' || saved === 'light') return saved;
+      return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
   const [runsData, setRunsData] = useState({ default_run: '', runs: [] });
   const [run, setRun] = useState('');
   const [section, setSection] = useState('overview');
   const [overview, setOverview] = useState(null);
   const [camerasData, setCamerasData] = useState(null);
+  const [datasetState, setDatasetState] = useState(null);
   const [selectedGid, setSelectedGid] = useState(null);
   const [identFilter, setIdentFilter] = useState({});
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem('opticid_sidebar_collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [loading, setLoading] = useState(true);
 
-  const loadRuns = async () => {
-    const r = await fetch('/api/runs').then((res) => res.json());
-    setRunsData(r);
-    if (!run && r.default_run) setRun(r.default_run);
+  const toggleSidebar = () => {
+    if (window.innerWidth <= 980) {
+      setMobileOpen((o) => !o);
+      return;
+    }
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('opticid_sidebar_collapsed', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
   };
 
-  useEffect(() => { loadRuns(); }, []);
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    try {
+      localStorage.setItem('tracegrid_theme', theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  const loadDatasetState = async () => {
+    try {
+      const res = await fetch('/api/annotate/state');
+      if (!res.ok) return;
+      const d = await res.json();
+      if (d?.dataset) setDatasetState(d.dataset);
+    } catch {
+      // non-fatal background sync
+    }
+  };
+
+  const loadRuns = async () => {
+    try {
+      const r = await fetch('/api/runs').then((res) => res.json());
+      setRunsData(r);
+      if (!run && r.default_run) setRun(r.default_run);
+    } catch (e) {
+      toast.error(e?.message || 'Unable to load pipeline runs from backend API', 'Connection Error');
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadRuns();
+    loadDatasetState();
+  }, []);
 
   const refreshActiveRun = async (targetRun) => {
     if (!targetRun) return;
@@ -133,9 +317,12 @@ export default function App() {
         fetch(`/api/overview?run=${encodeURIComponent(targetRun)}`).then((r) => r.json()),
         fetch(`/api/cameras?run=${encodeURIComponent(targetRun)}`).then((r) => r.json()),
       ]);
+      if (ov?.error) throw new Error(ov.error);
       setOverview(ov);
       setCamerasData(cm);
       setSelectedGid(ov?.top_identities?.[0]?.global_id || 1);
+    } catch (e) {
+      toast.error(e?.message || `Failed to load run "${targetRun}"`, 'Run Load Error');
     } finally {
       setLoading(false);
     }
@@ -163,61 +350,103 @@ export default function App() {
   const activeSec = SECTIONS.find((s) => s.id === section) || SECTIONS[0];
   const cameras = overview?.cameras?.map((c) => c.camera) || [];
 
+  const pinSidebarOpen = () => {
+    setSidebarCollapsed(false);
+    try {
+      localStorage.setItem('opticid_sidebar_collapsed', '0');
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSidebarClick = (e) => {
+    if (!sidebarCollapsed || window.innerWidth <= 980) return;
+    if (e.target.closest('button, a, input, select, textarea, form')) return;
+    pinSidebarOpen();
+  };
+
   return (
-    <div className="shell">
+    <div className={`shell ${sidebarCollapsed ? 'collapsed' : ''}`}>
       {mobileOpen && <div className="mobile-backdrop" onClick={() => setMobileOpen(false)} aria-hidden="true" />}
-      <aside className={`sidebar ${mobileOpen ? 'open' : ''}`}>
-        <div className="brand">
-          <div className="brand-title">
-            <span className="brand-mark"><Waypoints size={15} strokeWidth={2.1} /></span>
-            <span>TraceGrid</span>
-          </div>
-          <div className="brand-sub">Cross-Camera Person Re-ID</div>
-        </div>
-
-        <nav className="nav-list" aria-label="Dashboard sections">
-          {SECTIONS.map((s, idx) => {
-            const Icon = s.icon;
-            const showGroup = idx === 0 || SECTIONS[idx - 1].group !== s.group;
-            return (
-              <React.Fragment key={s.id}>
-                {showGroup && <div className="nav-group-label">{s.group}</div>}
-                <button
-                  className={`nav-btn ${section === s.id ? 'active' : ''}`}
-                  onClick={() => navigate(s.id)}
-                >
-                  <Icon size={15} />
-                  <span>{s.label}</span>
-                </button>
-              </React.Fragment>
-            );
-          })}
-        </nav>
-
-        <div className="sidebar-footer">
-          <div className="sidebar-run-box">
-            <div className="sidebar-run-top">
-              <span className={`run-dot ${loading ? 'loading' : ''}`} />
-              <span className="mono">{run || '—'}</span>
+      <div className="sidebar-slot">
+        <aside
+          className={`sidebar ${mobileOpen ? 'open' : ''}`}
+          onClick={handleSidebarClick}
+        >
+          <div className="brand">
+            <div className="brand-title">
+              <span className="brand-mark" aria-hidden="true">
+                <svg width="21" height="21" viewBox="0 0 24 24" fill="none">
+                  <circle cx="9.2" cy="12" r="5.8" stroke="currentColor" strokeWidth="2.1" />
+                  <circle cx="14.8" cy="12" r="5.8" stroke="currentColor" strokeWidth="2.1" opacity="0.65" />
+                  <circle cx="12" cy="12" r="2" fill="currentColor" />
+                </svg>
+              </span>
+              <span className="brand-text">OpticID</span>
             </div>
-            <div className="sidebar-run-sub mono">
-              {overview
-                ? `${overview.summary.n_identities} GIDs · ${overview.summary.n_tracklets} tracklets · ${cameras.length} cams`
-                : 'Loading run telemetry...'}
-            </div>
+            <button
+              type="button"
+              className="sidebar-icon-btn brand-toggle-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleSidebar();
+              }}
+              aria-label="Collapse sidebar"
+              title="Collapse sidebar"
+            >
+              <PanelLeftClose size={15} />
+            </button>
           </div>
-        </div>
-      </aside>
+
+          <nav className="nav-list" aria-label="Dashboard sections">
+            {SECTIONS.map((s, idx) => {
+              const Icon = s.icon;
+              const showGroup = idx === 0 || SECTIONS[idx - 1].group !== s.group;
+              const isActive = section === s.id;
+              return (
+                <React.Fragment key={s.id}>
+                  {showGroup && (
+                    <div className={`nav-group-slot ${idx === 0 ? 'first' : ''}`}>
+                      <span className="nav-group-text">{s.group}</span>
+                      {idx > 0 && <span className="nav-group-rule" aria-hidden="true" />}
+                    </div>
+                  )}
+                  <button
+                    className={`nav-btn ${isActive ? 'active' : ''}`}
+                    onClick={() => navigate(s.id)}
+                    title={s.label}
+                  >
+                    <span className="nav-icon-slot">
+                      <Icon size={17} active={isActive} />
+                    </span>
+                    <span className="nav-label">{s.label}</span>
+                  </button>
+                </React.Fragment>
+              );
+            })}
+          </nav>
+
+          <SidebarFooterCard
+            toast={toast}
+            collapsed={sidebarCollapsed}
+            onExpand={pinSidebarOpen}
+          />
+        </aside>
+      </div>
 
       <div className="main-area">
         <header className="topbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <button className="btn mobile-toggle" onClick={() => setMobileOpen((o) => !o)} aria-label="Toggle menu">
-              <Menu size={15} />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <button
+              type="button"
+              className="mobile-only-toggle"
+              onClick={() => setMobileOpen((o) => !o)}
+              aria-label="Toggle navigation menu"
+            >
+              <Menu size={16} />
             </button>
             <div className="topbar-title">
               <h1>{activeSec.label}</h1>
-              <p>{activeSec.desc}</p>
             </div>
           </div>
 
@@ -225,8 +454,24 @@ export default function App() {
             <RunSelector runs={runsData.runs || []} value={run} onChange={setRun} loading={loading} />
             <button
               type="button"
+              className="theme-toggle theme-toggle-icon"
+              onClick={() => {
+                const next = theme === 'dark' ? 'light' : 'dark';
+                setTheme(next);
+                toast.info(`Switched to ${next} appearance.`, 'Theme Updated', 2200);
+              }}
+              aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+              title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+            >
+              {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+            </button>
+            <button
+              type="button"
               className="btn btn-refresh-action"
-              onClick={() => Promise.all([loadRuns(), refreshActiveRun(run)])}
+              onClick={async () => {
+                await Promise.all([loadRuns(), loadDatasetState(), refreshActiveRun(run)]);
+                toast.info(`Synchronized telemetry for ${run || 'workspace'}.`, 'Dashboard Refreshed', 2600);
+              }}
               disabled={loading || !run}
               title="Reload active run and telemetry"
             >
@@ -238,10 +483,20 @@ export default function App() {
 
         <main className="content" key={`${section}-${run}`}>
           {section === 'overview' && (
-            <OverviewView run={run} overview={overview} loading={loading} onNavigate={navigate} onSelectGid={inspectGid} />
+            <OverviewView
+              run={run}
+              overview={overview}
+              loading={loading}
+              datasetState={datasetState}
+              onNavigate={navigate}
+              onSelectGid={inspectGid}
+            />
           )}
           {section === 'live' && (
             <LiveMonitoringView run={run} camerasData={camerasData} loading={loading} onSelectGid={inspectGid} />
+          )}
+          {section === 'annotate' && (
+            <AnnotateAndTrainView run={run} onDatasetChanged={setDatasetState} />
           )}
           {section === 'identities' && (
             <IdentitiesView
@@ -270,9 +525,17 @@ export default function App() {
           {section === 'history' && (
             <HistoryView runs={runsData.runs || []} currentRun={run} loading={loading} onSelectRun={(r) => { setRun(r); setSection('overview'); }} />
           )}
-          {section === 'system' && <SystemView />}
+          {section === 'system' && <SystemView datasetState={datasetState} />}
         </main>
       </div>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ToastProvider>
+      <AppShell />
+    </ToastProvider>
   );
 }

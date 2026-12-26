@@ -5,6 +5,7 @@ similarity.npz, metrics.json, gallery sheets, videos) plus live psutil telemetry
 """
 from __future__ import annotations
 
+import colorsys
 import csv
 import json
 import mimetypes
@@ -57,7 +58,7 @@ def _resolve_run_dir(run_name: str | None) -> Path:
         cand = (out / Path(run_name).name).resolve()
         if cand.is_dir() and cand.parent == out.resolve():
             return cand
-    for preferred in ("full_2hr", "first10_improved", "first10", "synthetic_demo"):
+    for preferred in ("full_2hr_v2", "full_2hr", "first10_improved", "first10", "synthetic_demo"):
         p = out / preferred
         if (p / "summary.json").is_file():
             return p
@@ -443,35 +444,72 @@ def _dir_size_mb(path: Path) -> float:
     return round(tot / (1024 * 1024), 2)
 
 
-def _draw_monochrome_overlay(frame: np.ndarray, boxes: list[tuple], camera: str, frame_idx: int,
-                             fps: float, gid_filter: int | None = None,
-                             tid_conf_map: dict[int, str] | None = None) -> np.ndarray:
+def _box_color_bgr(gid: int, tier: str = "") -> tuple[int, int, int]:
+    """Deterministic golden-ratio HSV colour per Global ID (BGR for OpenCV)."""
+    idx = abs(int(gid))
+    h = (idx * 0.6180339887498949) % 1.0
+    s = 0.78 + (idx % 3) * 0.07
+    v = 0.94 - ((idx // 3) % 2) * 0.10
+    r, g, b = colorsys.hsv_to_rgb(h, s, v)
+    return int(round(b * 255)), int(round(g * 255)), int(round(r * 255))
+
+
+def _draw_overlay(frame: np.ndarray, boxes: list[tuple], camera: str, frame_idx: int,
+                  fps: float, gid_filter: int | None = None,
+                  tid_conf_map: dict[int, str] | None = None) -> np.ndarray:
     im = frame.copy()
-    for x1, y1, x2, y2, conf, gid, lid, tid in boxes:
-        if gid_filter is not None and gid != gid_filter:
-            # Subtle dimmed secondary boxes when focusing on one Global ID
-            cv2.rectangle(im, (int(x1), int(y1)), (int(x2), int(y2)), (140, 140, 140), 1)
-            continue
-        xi1, yi1, xi2, yi2 = int(x1), int(y1), int(x2), int(y2)
-        thick = 3 if gid_filter == gid else 2
-        cv2.rectangle(im, (xi1, yi1), (xi2, yi2), (0, 0, 0), thick + 2)
-        cv2.rectangle(im, (xi1, yi1), (xi2, yi2), (255, 255, 255), thick)
+    h, w = im.shape[:2]
+    k = max(0.75, min(1.85, w / 960.0))
+    lbl_scale = 0.64 * k
+    lbl_thick = 2 if k >= 0.85 else 1
+    pad_x = max(7, int(round(9 * k)))
+    pad_y = max(5, int(round(6 * k)))
+
+    # Draw larger boxes first so foreground boxes never hide smaller background IDs/pills
+    ordered = sorted(boxes, key=lambda b: max(1.0, (b[2] - b[0]) * (b[3] - b[1])), reverse=True)
+    for x1, y1, x2, y2, conf, gid, lid, tid in ordered:
         tier = (tid_conf_map or {}).get(tid, "")
-        label = f"G{gid} L{lid} {conf:.2f}" + (f" [{tier[:4]}]" if tier else "")
-        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
-        ty = max(th + 8, yi1)
-        cv2.rectangle(im, (xi1, ty - th - 8), (xi1 + tw + 10, ty), (18, 18, 20), -1)
-        cv2.rectangle(im, (xi1, ty - th - 8), (xi1 + tw + 10, ty), (255, 255, 255), 1)
-        cv2.putText(im, label, (xi1 + 5, ty - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
+        xi1, yi1, xi2, yi2 = int(x1), int(y1), int(x2), int(y2)
+        if gid_filter is not None and gid != gid_filter:
+            cv2.rectangle(im, (xi1, yi1), (xi2, yi2), (110, 118, 132), 1)
+            continue
+        color = _box_color_bgr(gid, tier)
+        thick = max(3, int(round(3.2 * k))) if gid_filter == gid else max(2, int(round(2.5 * k)))
+        cv2.rectangle(im, (xi1, yi1), (xi2, yi2), (12, 14, 18), thick + 2)
+        cv2.rectangle(im, (xi1, yi1), (xi2, yi2), color, thick)
+
+        label = f"G{gid}  {int(round(conf * 100))}%"
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, lbl_scale, lbl_thick)
+        pill_w = tw + pad_x * 2
+        pill_h = th + pad_y * 2 + 2
+        px = min(max(0, xi1), max(0, w - pill_w))
+        py_bot = max(pill_h + 2, yi1)
+        py_top = py_bot - pill_h
+
+        cv2.rectangle(im, (px, py_top), (px + pill_w, py_bot), color, -1)
+        cv2.rectangle(im, (px, py_top), (px + pill_w, py_bot), (12, 14, 18), 1)
+        b_c, g_c, r_c = color
+        lum = 0.114 * b_c + 0.587 * g_c + 0.299 * r_c
+        txt_color = (16, 18, 22) if lum > 158 else (255, 255, 255)
+        cv2.putText(
+            im, label, (px + pad_x, py_bot - pad_y - 1),
+            cv2.FONT_HERSHEY_SIMPLEX, lbl_scale, txt_color, lbl_thick, cv2.LINE_AA,
+        )
 
     t_s = frame_idx / max(fps, 1.0)
     mm, ss = divmod(int(t_s), 60)
     hh, mm = divmod(mm, 60)
     hud = f"{camera}  |  f {frame_idx}  |  {hh:02d}:{mm:02d}:{ss:02d}  |  det {len(boxes)}"
-    (hw, hh_t), _ = cv2.getTextSize(hud, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
-    cv2.rectangle(im, (12, 12), (24 + hw, 24 + hh_t), (12, 12, 14), -1)
-    cv2.rectangle(im, (12, 12), (24 + hw, 24 + hh_t), (220, 220, 225), 1)
-    cv2.putText(im, hud, (18, 18 + hh_t), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+    hud_scale = 0.62 * k
+    hud_thick = 2 if k >= 0.90 else 1
+    (hw, hh_t), _ = cv2.getTextSize(hud, cv2.FONT_HERSHEY_SIMPLEX, hud_scale, hud_thick)
+    hx1, hy1 = 12, 12
+    hx2 = min(w - 8, hx1 + hw + 24)
+    hy2 = hy1 + hh_t + 16
+    cv2.rectangle(im, (hx1, hy1), (hx2, hy2), (20, 20, 24), -1)
+    cv2.rectangle(im, (hx1, hy1), (hx1 + 4, hy2), (136, 148, 13), -1)
+    cv2.rectangle(im, (hx1, hy1), (hx2, hy2), (68, 72, 82), 1)
+    cv2.putText(im, hud, (hx1 + 12, hy2 - 8), cv2.FONT_HERSHEY_SIMPLEX, hud_scale, (248, 250, 252), hud_thick, cv2.LINE_AA)
     return im
 
 
@@ -495,12 +533,22 @@ def _render_frame_jpeg(store: RunStore, camera: str, frame_idx: int, annotate: b
     fr = _POOL.read_frame(vp, frame_idx)
     if fr is None:
         return None
+    scale = 1.0
+    if width and fr.shape[1] > width:
+        scale = width / fr.shape[1]
+        nh = max(2, int(fr.shape[0] * scale))
+        fr = cv2.resize(fr, (width, nh), interpolation=cv2.INTER_AREA)
     if annotate:
         _, boxes = store.boxes_near_frame(camera, frame_idx)
+        if scale != 1.0:
+            boxes = [
+                (x1 * scale, y1 * scale, x2 * scale, y2 * scale, conf, gid, lid, tid)
+                for (x1, y1, x2, y2, conf, gid, lid, tid) in boxes
+            ]
         fps = _safe_float(store.meta.get(camera, {}).get("fps"), 25.0)
         tier_map = {t["tracklet_id"]: t["confidence"] for t in store.tracklets if t["camera"] == camera}
-        fr = _draw_monochrome_overlay(fr, boxes, camera, frame_idx, fps, gid_filter, tier_map)
-    data = _encode_jpeg(fr, width)
+        fr = _draw_overlay(fr, boxes, camera, frame_idx, fps, gid_filter, tier_map)
+    data = _encode_jpeg(fr, None)
     if data:
         _POOL.put_cached_frame(ckey, data)
     return data
@@ -588,7 +636,7 @@ def build_analytics_payload(store: RunStore) -> dict:
 
     # Gather baseline metrics across runs for honest comparison
     run_comparisons = []
-    for rname in ("first10", "first10_improved", "full_2hr"):
+    for rname in ("first10", "first10_improved", "full_2hr", "full_2hr_v2"):
         rp = _run_root() / rname
         if (rp / "metrics.json").is_file() and (rp / "summary.json").is_file():
             mj = json.loads((rp / "metrics.json").read_text())
@@ -796,24 +844,88 @@ class DashboardHandler(BaseHTTPRequestHandler):
         with open(path, "rb") as f:
             shutil.copyfileobj(f, self.wfile, length=65536)
 
+    def _ann(self):
+        from . import annotate
+        annotate.ROOT = ROOT
+        return annotate
+
+    def _read_json_body(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        return json.loads(raw.decode("utf-8"))
+
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
         run = qs.get("run", [None])[0]
-        if parsed.path == "/api/identities/review":
-            length = int(self.headers.get("Content-Length", "0") or 0)
-            raw = self.rfile.read(length) if length > 0 else b"{}"
-            try:
-                body = json.loads(raw.decode("utf-8"))
+        try:
+            if parsed.path == "/api/identities/review":
+                body = self._read_json_body()
                 gid = int(body["global_id"])
                 status = str(body.get("status", "verified"))
                 note = str(body.get("note", ""))[:500]
                 store = get_run_store(run)
                 rec = store.save_review(gid, status, note)
-                self._send_json({"ok": True, "review": rec})
-            except Exception as e:
-                self._send_json({"error": str(e)}, status=400)
-            return
+                return self._send_json({"ok": True, "review": rec})
+
+            ann = self._ann()
+            if parsed.path == "/api/annotate/upload":
+                body = self._read_json_body()
+                added = ann.upload_images(body.get("files") or [])
+                return self._send_json({"ok": True, "added": added})
+            if parsed.path == "/api/annotate/import_run":
+                body = self._read_json_body()
+                store = get_run_store(run or body.get("run"))
+                added = ann.import_run_frames(
+                    store,
+                    camera=body.get("camera") or None,
+                    limit=_safe_int(body.get("limit"), 8),
+                    low_conf_first=bool(body.get("low_conf_first", True)),
+                )
+                return self._send_json({"ok": True, "added": added})
+            if parsed.path == "/api/annotate/save":
+                body = self._read_json_body()
+                rec = ann.save_image_annotations(
+                    str(body["image_id"]),
+                    body.get("boxes") or [],
+                    str(body.get("status", "labeled")),
+                )
+                return self._send_json({"ok": True, "image": rec, **ann.get_dataset_summary()})
+            if parsed.path == "/api/annotate/batch_status":
+                body = self._read_json_body()
+                updated = ann.batch_update_status(
+                    [str(x) for x in (body.get("image_ids") or [])],
+                    str(body.get("status", "reviewed")),
+                )
+                return self._send_json({"ok": True, "updated": updated, **ann.get_dataset_summary()})
+            if parsed.path == "/api/annotate/delete":
+                body = self._read_json_body()
+                ann.delete_annotation_image(str(body["image_id"]))
+                return self._send_json({"ok": True, **ann.get_dataset_summary()})
+            if parsed.path == "/api/annotate/prelabel":
+                body = self._read_json_body()
+                ct = _safe_float(body.get("conf_thresh"), -1.0)
+                updated = ann.prelabel_images(
+                    body.get("image_ids") or None,
+                    match_reid=bool(body.get("match_reid", True)),
+                    conf_thresh=(ct if ct > 0 else None),
+                )
+                return self._send_json({"ok": True, "updated": updated, **ann.get_dataset_summary()})
+            if parsed.path == "/api/annotate/export":
+                body = self._read_json_body()
+                meta = ann.export_dataset(str(body.get("format", "reid")))
+                return self._send_json({"ok": True, "export": meta})
+            if parsed.path == "/api/annotate/retrain":
+                body = self._read_json_body()
+                job = ann.start_retraining(
+                    epochs=_safe_int(body.get("epochs"), 12),
+                    lr=_safe_float(body.get("lr"), 1.5e-5),
+                )
+                return self._send_json({"ok": True, "job": job})
+        except FileNotFoundError as e:
+            return self._send_json({"error": str(e)}, status=404)
+        except Exception as e:
+            return self._send_json({"error": str(e)}, status=400)
         self._send_json({"error": "Not found"}, status=404)
 
     def do_GET(self) -> None:
@@ -827,6 +939,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._send_json(_list_runs_payload())
             if path == "/api/system":
                 return self._send_json(build_system_payload())
+            if path == "/api/annotate/state":
+                return self._send_json(self._ann().get_workspace_state())
+            if path == "/api/annotate/image":
+                img_path = self._ann().get_image_file(qs.get("id", [""])[0])
+                ctype = mimetypes.guess_type(str(img_path))[0] or "image/jpeg"
+                return self._send_bytes(img_path.read_bytes(), ctype, cache="public, max-age=120")
+            if path == "/api/annotate/download":
+                fmt = qs.get("format", ["yolo"])[0]
+                blob = self._ann().build_export_zip(fmt)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Disposition", f'attachment; filename="dataset_{fmt}.zip"')
+                self.send_header("Content-Length", str(len(blob)))
+                self.end_headers()
+                self.wfile.write(blob)
+                return
+            if path == "/api/annotate/train_status":
+                return self._send_json(self._ann().get_train_status())
 
             if path.startswith("/api/"):
                 store = get_run_store(run)
@@ -942,7 +1072,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         data = _render_frame_jpeg(store, cam, frame_idx, annotate, gid_filter, width if width > 0 else None)
         if not data:
             return self._send_json({"error": f"Frame unavailable for {cam} @ {frame_idx}"}, status=404)
-        self._send_bytes(data, "image/jpeg", cache="public, max-age=60")
+        self._send_bytes(data, "image/jpeg", cache="no-store")
 
     def _handle_frame_detections(self, store: RunStore, qs: dict) -> None:
         cam = qs.get("camera", [store.cameras[0]])[0]
@@ -1125,7 +1255,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "run": store.name,
             "cameras": store.cameras,
             "matrix": matrix,
-            "events": store.transitions_events[:400],
+            "events": store.transitions_events,
             "total_events": len(store.transitions_events),
         })
 
@@ -1184,7 +1314,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         low_purity = sorted(
             [t for t in store.tracklets if t["n_embeddings"] >= 3 and t["purity"] < 0.78],
             key=lambda x: (x["purity"], -x["n_obs"]),
-        )[:80]
+        )
 
         same_cam_dups = []
         for gid, ts in store.tracklets_by_gid.items():
@@ -1206,7 +1336,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "n_uncertain_pairs": store.summary.get("n_uncertain_pairs", len(uncertain_enriched)),
             "uncertain_pairs": uncertain_enriched,
             "low_purity_tracklets": low_purity,
-            "fragmented_identities": same_cam_dups[:60],
+            "fragmented_identities": same_cam_dups,
         })
 
     def _handle_videos(self, store: RunStore) -> None:

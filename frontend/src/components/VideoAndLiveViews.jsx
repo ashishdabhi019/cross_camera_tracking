@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Camera, Download, Eye, Film, LayoutGrid, Pause, Play,
-  RotateCcw, Search, SkipBack, SkipForward, SlidersHorizontal, X,
+  Camera, ChevronLeft, ChevronRight, Download, Eye, Film, LayoutGrid,
+  Maximize2, Minimize2, Pause, Play, RotateCcw, Search, SkipBack,
+  SkipForward, SlidersHorizontal, X,
 } from 'lucide-react';
+import { LuVideo } from 'react-icons/lu';
+import { Pagination } from './Pagination.jsx';
 import { GridCardsSkeleton, ImageWithSkeleton, TableSkeleton } from './Skeletons.jsx';
 
 function fmtTime(sec) {
@@ -13,6 +16,32 @@ function fmtTime(sec) {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 
+export function gidColorStyle(gid) {
+  const idx = Math.abs(Math.trunc(Number(gid) || 0));
+  const h = (((idx * 0.6180339887498949) % 1) + 1) % 1;
+  const s = 0.78 + (idx % 3) * 0.07;
+  const v = 0.94 - (Math.floor(idx / 3) % 2) * 0.10;
+  const i = Math.floor(h * 6);
+  const f = h * 6 - i;
+  const p = v * (1 - s);
+  const q = v * (1 - f * s);
+  const t = v * (1 - (1 - f) * s);
+  const [r, g, b] = [
+    [v, t, p],
+    [q, v, p],
+    [p, v, t],
+    [p, q, v],
+    [t, p, v],
+    [v, p, q],
+  ][i % 6];
+  const ri = Math.round(r * 255);
+  const gi = Math.round(g * 255);
+  const bi = Math.round(b * 255);
+  const lum = 0.299 * ri + 0.587 * gi + 0.114 * bi;
+  const bg = `rgb(${ri}, ${gi}, ${bi})`;
+  return { background: bg, color: lum > 158 ? '#09090b' : '#ffffff', borderColor: bg, fontWeight: 600 };
+}
+
 function tierBadgeClass(tier) {
   if (tier === 'confirmed') return 'badge-good';
   if (tier === 'probable') return 'badge-info';
@@ -21,22 +50,45 @@ function tierBadgeClass(tier) {
   return '';
 }
 
+const LIVE_SPEEDS = [
+  { key: 0.5, label: '0.5x', step: 1, fps: 5 },
+  { key: 1, label: '1x', step: 2, fps: 8 },
+  { key: 2, label: '2x', step: 4, fps: 10 },
+  { key: 4, label: '4x', step: 8, fps: 12 },
+];
+
 export function LiveMonitoringView({ run, camerasData, loading, onSelectGid }) {
-  const cameras = camerasData?.cameras || [];
+  const cameras = useMemo(() => camerasData?.cameras || [], [camerasData]);
   const [selectedCam, setSelectedCam] = useState(null);
-  const [liveMode, setLiveMode] = useState(false);
-  const [annotate, setAnnotate] = useState(true);
+  const [fullscreenCam, setFullscreenCam] = useState(null);
+  const [gridCols, setGridCols] = useState(2);
+  const [playingMap, setPlayingMap] = useState({});
+  const [boxMap, setBoxMap] = useState({});
+  const [speedMap, setSpeedMap] = useState({});
   const [gidFilter, setGidFilter] = useState('');
   const [frameMap, setFrameMap] = useState({});
   const [frameDets, setFrameDets] = useState(null);
+  const [fsDets, setFsDets] = useState(null);
+  const [detPage, setDetPage] = useState(0);
+  const [detPageSize, setDetPageSize] = useState(10);
 
   useEffect(() => {
     if (cameras.length > 0) {
-      const init = {};
+      const initFrames = {};
+      const initPlay = {};
+      const initBoxes = {};
+      const initSpeed = {};
       cameras.forEach((c) => {
-        init[c.camera] = c.sample_frame || 0;
+        initFrames[c.camera] = c.sample_frame || 0;
+        initPlay[c.camera] = false;
+        initBoxes[c.camera] = true;
+        initSpeed[c.camera] = 1;
       });
-      setFrameMap(init);
+      setFrameMap(initFrames);
+      setPlayingMap(initPlay);
+      setBoxMap(initBoxes);
+      setSpeedMap(initSpeed);
+      setFullscreenCam(null);
       if (!selectedCam || !cameras.some((c) => c.camera === selectedCam)) {
         setSelectedCam(cameras[0].camera);
       }
@@ -48,15 +100,141 @@ export function LiveMonitoringView({ run, camerasData, loading, onSelectGid }) {
     [cameras, selectedCam]
   );
 
+  const fsCamObj = useMemo(
+    () => cameras.find((c) => c.camera === fullscreenCam) || null,
+    [cameras, fullscreenCam]
+  );
+
   const curFrame = activeCamObj ? (frameMap[activeCamObj.camera] ?? activeCamObj.sample_frame ?? 0) : 0;
+  const fsFrame = fsCamObj ? (frameMap[fsCamObj.camera] ?? fsCamObj.sample_frame ?? 0) : 0;
 
   useEffect(() => {
     if (!activeCamObj) return;
+    setDetPage(0);
     fetch(`/api/frame_detections?run=${encodeURIComponent(run)}&camera=${encodeURIComponent(activeCamObj.camera)}&frame=${curFrame}`)
       .then((r) => r.json())
       .then(setFrameDets)
       .catch(() => setFrameDets(null));
   }, [run, activeCamObj, curFrame]);
+
+  useEffect(() => {
+    if (!fsCamObj) {
+      setFsDets(null);
+      return;
+    }
+    fetch(`/api/frame_detections?run=${encodeURIComponent(run)}&camera=${encodeURIComponent(fsCamObj.camera)}&frame=${fsFrame}`)
+      .then((r) => r.json())
+      .then(setFsDets)
+      .catch(() => setFsDets(null));
+  }, [run, fsCamObj, fsFrame]);
+
+  const stepCam = (camObj, delta) => {
+    if (!camObj) return;
+    const cam = camObj.camera;
+    const maxF = Math.max((camObj.n_frames || 1) - 1, 1);
+    setPlayingMap((p) => ({ ...p, [cam]: false }));
+    setFrameMap((m) => ({
+      ...m,
+      [cam]: Math.max(0, Math.min(maxF, (m[cam] ?? camObj.sample_frame ?? 0) + delta)),
+    }));
+  };
+
+  const resetCam = (camObj) => {
+    if (!camObj) return;
+    const cam = camObj.camera;
+    setPlayingMap((p) => ({ ...p, [cam]: false }));
+    setFrameMap((m) => ({ ...m, [cam]: camObj.sample_frame || 0 }));
+  };
+
+  const togglePlayCam = (cam) => {
+    setPlayingMap((p) => ({ ...p, [cam]: !p[cam] }));
+  };
+
+  const toggleBoxesCam = (cam) => {
+    setBoxMap((b) => ({ ...b, [cam]: b[cam] === false }));
+  };
+
+  const setSpeedCam = (cam, sp) => {
+    setSpeedMap((s) => ({ ...s, [cam]: sp }));
+  };
+
+  const allPlaying = cameras.length > 0 && cameras.every((c) => Boolean(playingMap[c.camera]));
+  const allBoxesOn = cameras.length > 0 && cameras.every((c) => boxMap[c.camera] !== false);
+
+  const toggleAllStreams = () => {
+    const target = !allPlaying;
+    const next = {};
+    cameras.forEach((c) => { next[c.camera] = target; });
+    setPlayingMap(next);
+  };
+
+  const toggleAllBoxes = () => {
+    const target = !allBoxesOn;
+    const next = {};
+    cameras.forEach((c) => { next[c.camera] = target; });
+    setBoxMap(next);
+  };
+
+  const resetAllCameras = () => {
+    const nextF = {};
+    const nextP = {};
+    cameras.forEach((c) => {
+      nextF[c.camera] = c.sample_frame || 0;
+      nextP[c.camera] = false;
+    });
+    setFrameMap(nextF);
+    setPlayingMap(nextP);
+  };
+
+  useEffect(() => {
+    if (!fsCamObj) return undefined;
+    const onKey = (e) => {
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setFullscreenCam(null);
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        togglePlayCam(fsCamObj.camera);
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        stepCam(fsCamObj, e.shiftKey ? -25 : -1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        stepCam(fsCamObj, e.shiftKey ? 25 : 1);
+      } else if (e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        toggleBoxesCam(fsCamObj.camera);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [fsCamObj]);
+
+  const buildCamUrl = (c, width = 960) => {
+    const cam = c.camera;
+    const fr = frameMap[cam] ?? c.sample_frame ?? 0;
+    const showBox = boxMap[cam] !== false;
+    const isPlaying = Boolean(playingMap[cam]);
+    const spCfg = LIVE_SPEEDS.find((s) => s.key === (speedMap[cam] ?? 1)) || LIVE_SPEEDS[1];
+    const qs = `run=${encodeURIComponent(run)}&camera=${encodeURIComponent(cam)}&annotate=${showBox ? '1' : '0'}&gid=${encodeURIComponent(gidFilter)}`;
+    return isPlaying
+      ? `/api/stream?${qs}&start=${fr}&step=${spCfg.step}&fps=${spCfg.fps}&width=${width}`
+      : `/api/frame?${qs}&frame=${fr}&width=${width}`;
+  };
+
+  const downloadSnapshot = (c) => {
+    const cam = c.camera;
+    const fr = frameMap[cam] ?? c.sample_frame ?? 0;
+    const showBox = boxMap[cam] !== false;
+    const url = `/api/frame?run=${encodeURIComponent(run)}&camera=${encodeURIComponent(cam)}&frame=${fr}&annotate=${showBox ? '1' : '0'}&gid=${encodeURIComponent(gidFilter)}&width=1920`;
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${run}_${cam}_f${fr}.jpg`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
 
   if (loading || !camerasData) {
     return (
@@ -73,22 +251,29 @@ export function LiveMonitoringView({ run, camerasData, loading, onSelectGid }) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-      <div className="card" style={{ padding: '12px 18px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <button className={`btn ${liveMode ? 'btn-primary' : ''}`} onClick={() => setLiveMode((v) => !v)}>
-            {liveMode ? <Pause size={14} /> : <Play size={14} />}
-            {liveMode ? 'Pause Multi-Stream' : 'Play Live MJPEG Streams'}
+      <div className="card" style={{ padding: '12px 16px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <button className={`btn ${allPlaying ? 'btn-primary' : ''}`} onClick={toggleAllStreams}>
+            {allPlaying ? <Pause size={14} /> : <LuVideo size={15} />}
+            {allPlaying ? 'Pause All Streams' : 'Play All Streams'}
           </button>
-          <button className={`btn ${annotate ? 'btn-primary' : ''}`} onClick={() => setAnnotate((v) => !v)}>
+          <button className={`btn ${allBoxesOn ? 'btn-primary' : ''}`} onClick={toggleAllBoxes}>
             <SlidersHorizontal size={14} />
-            Boxes {annotate ? 'On' : 'Off'}
+            All Boxes {allBoxesOn ? 'On' : 'Off'}
           </button>
+          <button className="btn" onClick={resetAllCameras} title="Reset all cameras to initial active frame">
+            <RotateCcw size={14} /> Reset All
+          </button>
+          <div className="seg-control">
+            <button type="button" className={`seg-btn ${gridCols === 2 ? 'active' : ''}`} onClick={() => setGridCols(2)}>2×2 Grid</button>
+            <button type="button" className={`seg-btn ${gridCols === 1 ? 'active' : ''}`} onClick={() => setGridCols(1)}>Wide 1-Col</button>
+          </div>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <span className="card-sub">Filter Global ID:</span>
           <input
             className="input mono"
-            style={{ width: 110 }}
+            style={{ width: 108 }}
             placeholder="e.g. 26"
             value={gidFilter}
             onChange={(e) => setGidFilter(e.target.value.replace(/[^0-9]/g, ''))}
@@ -101,66 +286,308 @@ export function LiveMonitoringView({ run, camerasData, loading, onSelectGid }) {
         </div>
       </div>
 
-      <div className="grid-2">
+      <div className={gridCols === 2 ? 'grid-2' : ''} style={gridCols === 1 ? { display: 'flex', flexDirection: 'column', gap: 16 } : undefined}>
         {cameras.map((c) => {
-          const fr = frameMap[c.camera] ?? c.sample_frame ?? 0;
-          const qs = `run=${encodeURIComponent(run)}&camera=${encodeURIComponent(c.camera)}&annotate=${annotate ? '1' : '0'}&gid=${encodeURIComponent(gidFilter)}`;
-          const srcUrl = liveMode
-            ? `/api/stream?${qs}&start=${fr}&stride=${Math.max(2, (c.stride || 1) * 2)}&fps=5&width=720`
-            : `/api/frame?${qs}&frame=${fr}&width=720`;
-          const isSel = activeCamObj?.camera === c.camera;
+          const cam = c.camera;
+          const fr = frameMap[cam] ?? c.sample_frame ?? 0;
+          const isPlaying = Boolean(playingMap[cam]);
+          const showBox = boxMap[cam] !== false;
+          const speedVal = speedMap[cam] ?? 1;
+          const srcUrl = buildCamUrl(c, gridCols === 1 ? 1280 : 960);
+          const isSel = activeCamObj?.camera === cam;
+          const maxF = Math.max((c.n_frames || 1) - 1, 1);
+
           return (
             <div
-              key={c.camera}
+              key={cam}
               className="card card-interactive"
               style={{
                 padding: 14,
-                borderColor: isSel ? '#18181b' : 'var(--border)',
-                boxShadow: isSel ? '0 0 0 1.5px var(--ink), 0 6px 16px rgba(9,9,11,0.06)' : undefined,
+                borderColor: isSel ? 'var(--accent)' : 'var(--border)',
+                boxShadow: isSel ? '0 0 0 1.5px var(--accent), 0 8px 20px var(--accent-soft)' : undefined,
                 cursor: 'pointer',
               }}
-              onClick={() => setSelectedCam(c.camera)}
+              onClick={() => setSelectedCam(cam)}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  {liveMode ? <span className="run-dot" /> : <Camera size={14} />}
-                  <strong style={{ fontSize: 13 }}>{c.camera}</strong>
-                  {isSel && <span className="badge badge-solid">Inspecting</span>}
+                  {isPlaying ? <span className="run-dot" /> : <LuVideo size={15} />}
+                  <strong style={{ fontSize: 13 }}>{cam}</strong>
+                  {isPlaying && <span className="badge badge-good">LIVE {speedVal}x</span>}
+                  {!isPlaying && isSel && <span className="badge badge-info">Inspecting</span>}
                 </div>
-                <div style={{ display: 'flex', gap: 6 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }} onClick={(e) => e.stopPropagation()}>
                   <span className="badge mono">{c.fps} fps</span>
                   <span className="badge mono">{c.unique_global_ids} GIDs</span>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${showBox ? 'btn-primary' : ''}`}
+                    style={{ padding: '0 8px' }}
+                    onClick={() => toggleBoxesCam(cam)}
+                    title={showBox ? 'Hide bounding boxes on this camera' : 'Show bounding boxes on this camera'}
+                  >
+                    <SlidersHorizontal size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ padding: '0 8px' }}
+                    onClick={() => downloadSnapshot(c)}
+                    title="Download HD annotated frame"
+                  >
+                    <Download size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ padding: '0 8px' }}
+                    onClick={() => {
+                      setSelectedCam(cam);
+                      setFullscreenCam(cam);
+                    }}
+                    title="Fullscreen view (F / Double-click)"
+                  >
+                    <Maximize2 size={12} />
+                  </button>
                 </div>
               </div>
-              <div className="video-stage">
+
+              <div
+                className="video-stage"
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedCam(cam);
+                  setFullscreenCam(cam);
+                }}
+                title="Double-click for fullscreen"
+              >
                 {c.has_source_video ? (
-                  liveMode ? (
-                    <img src={srcUrl} alt={c.camera} style={{ maxHeight: 280 }} />
+                  isPlaying ? (
+                    <img src={srcUrl} alt={cam} style={{ maxHeight: gridCols === 1 ? 460 : 280 }} />
                   ) : (
-                    <ImageWithSkeleton src={srcUrl} alt={c.camera} style={{ width: '100%', height: 260, objectFit: 'contain', display: 'block' }} />
+                    <ImageWithSkeleton src={srcUrl} alt={cam} style={{ width: '100%', height: gridCols === 1 ? 440 : 260, objectFit: 'contain', display: 'block' }} />
                   )
                 ) : (
-                  <div style={{ padding: 48, textAlign: 'center', color: '#a1a1aa' }}>Source video unavailable on disk</div>
+                  <div style={{ padding: 48, textAlign: 'center', color: 'var(--ink-muted)' }}>Source video unavailable on disk</div>
                 )}
               </div>
+
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 10, gap: 10 }} onClick={(e) => e.stopPropagation()}>
                 <input
                   type="range"
                   className="range-slider"
                   min={0}
-                  max={Math.max(c.n_frames - 1, 1)}
+                  max={maxF}
                   value={fr}
-                  onChange={(e) => setFrameMap((m) => ({ ...m, [c.camera]: Number(e.target.value) }))}
+                  onChange={(e) => {
+                    setPlayingMap((p) => ({ ...p, [cam]: false }));
+                    setFrameMap((m) => ({ ...m, [cam]: Number(e.target.value) }));
+                  }}
                   style={{ flex: 1 }}
                 />
-                <span className="mono nowrap" style={{ fontSize: 11, color: 'var(--ink-secondary)', minWidth: 96, textAlign: 'right' }}>
+                <span className="mono nowrap" style={{ fontSize: 11, color: 'var(--ink-secondary)', minWidth: 100, textAlign: 'right' }}>
                   f {fr} ({fmtTime(fr / Math.max(c.fps, 1))})
                 </span>
+              </div>
+
+              <div className="live-cam-controls" onClick={(e) => e.stopPropagation()}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${isPlaying ? 'btn-primary' : ''}`}
+                    onClick={() => togglePlayCam(cam)}
+                    title={isPlaying ? 'Pause stream' : 'Play stream'}
+                  >
+                    {isPlaying ? <Pause size={12} /> : <Play size={12} />}
+                    <span>{isPlaying ? 'Pause' : 'Play'}</span>
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={() => stepCam(c, -25)} title="Back 25 frames (~1s)">
+                    <SkipBack size={12} /> -25f
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={() => stepCam(c, -1)} title="Previous frame">
+                    <ChevronLeft size={12} />
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={() => stepCam(c, 1)} title="Next frame">
+                    <ChevronRight size={12} />
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={() => stepCam(c, 25)} title="Forward 25 frames (~1s)">
+                    +25f <SkipForward size={12} />
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={() => resetCam(c)} title="Jump to first active frame">
+                    <RotateCcw size={12} />
+                  </button>
+                </div>
+
+                <div className="seg-control">
+                  {LIVE_SPEEDS.map((sp) => (
+                    <button
+                      key={sp.key}
+                      type="button"
+                      className={`seg-btn ${speedVal === sp.key ? 'active' : ''}`}
+                      onClick={() => setSpeedCam(cam, sp.key)}
+                      style={{ padding: '2px 7px', fontSize: 10.5 }}
+                    >
+                      {sp.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           );
         })}
       </div>
+
+      {fsCamObj && (
+        <div className="live-fs-overlay">
+          <div className="live-fs-top">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              {playingMap[fsCamObj.camera] ? <span className="run-dot" /> : <LuVideo size={16} />}
+              <strong className="mono" style={{ fontSize: 14 }}>{fsCamObj.camera}</strong>
+              <span className="badge mono" style={{ background: '#18181b', borderColor: '#3f3f46', color: '#a1a1aa' }}>
+                {fsCamObj.fps} fps · {fsCamObj.unique_global_ids} GIDs
+              </span>
+              <div className="seg-control">
+                {cameras.map((c) => (
+                  <button
+                    key={c.camera}
+                    type="button"
+                    className={`seg-btn ${c.camera === fsCamObj.camera ? 'active' : ''}`}
+                    onClick={() => {
+                      setSelectedCam(c.camera);
+                      setFullscreenCam(c.camera);
+                    }}
+                    style={{ fontSize: 11 }}
+                  >
+                    {c.camera.replace('bullpen_camera_', 'Bullpen C').replace('entrance_camera_', 'Entrance C')}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <input
+                className="input mono"
+                style={{ width: 106, height: 30, fontSize: 12 }}
+                placeholder="Filter GID..."
+                value={gidFilter}
+                onChange={(e) => setGidFilter(e.target.value.replace(/[^0-9]/g, ''))}
+              />
+              <button
+                type="button"
+                className={`btn btn-sm ${boxMap[fsCamObj.camera] !== false ? 'btn-primary' : ''}`}
+                onClick={() => toggleBoxesCam(fsCamObj.camera)}
+                title="Toggle Boxes (B)"
+              >
+                <SlidersHorizontal size={12} /> Boxes {boxMap[fsCamObj.camera] !== false ? 'On' : 'Off'}
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => downloadSnapshot(fsCamObj)} title="Save HD Frame">
+                <Download size={12} /> Snapshot
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => setFullscreenCam(null)} title="Exit Fullscreen (Esc)">
+                <Minimize2 size={12} /> Exit Fullscreen
+              </button>
+            </div>
+          </div>
+
+          <div className="live-fs-stage">
+            {fsCamObj.has_source_video ? (
+              <img src={buildCamUrl(fsCamObj, 1440)} alt={fsCamObj.camera} />
+            ) : (
+              <div style={{ color: '#a1a1aa' }}>Source video unavailable on disk</div>
+            )}
+          </div>
+
+          <div className="live-fs-dock">
+            {(fsDets?.detections || []).length > 0 && !playingMap[fsCamObj.camera] && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span className="mono" style={{ fontSize: 11, color: '#a1a1aa', marginRight: 4 }}>
+                  Detected ({fsDets.detections.length}):
+                </span>
+                {fsDets.detections.slice(0, 14).map((d) => (
+                  <button
+                    key={`${d.tracklet_id}-${d.local_id}`}
+                    type="button"
+                    className="badge mono"
+                    style={{ ...gidColorStyle(d.global_id), cursor: 'pointer' }}
+                    onClick={() => {
+                      setFullscreenCam(null);
+                      onSelectGid(d.global_id);
+                    }}
+                    title={`Inspect G${d.global_id} (conf ${d.conf.toFixed(2)})`}
+                  >
+                    G{d.global_id} · {Math.round(d.conf * 100)}%
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <input
+                type="range"
+                className="range-slider"
+                min={0}
+                max={Math.max((fsCamObj.n_frames || 1) - 1, 1)}
+                value={fsFrame}
+                onChange={(e) => {
+                  setPlayingMap((p) => ({ ...p, [fsCamObj.camera]: false }));
+                  setFrameMap((m) => ({ ...m, [fsCamObj.camera]: Number(e.target.value) }));
+                }}
+                style={{ flex: 1 }}
+              />
+              <span className="mono nowrap" style={{ fontSize: 12, color: '#e4e4e7', minWidth: 120, textAlign: 'right' }}>
+                f {fsFrame} / {fsCamObj.n_frames} ({fmtTime(fsFrame / Math.max(fsCamObj.fps, 1))})
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${playingMap[fsCamObj.camera] ? 'btn-primary' : ''}`}
+                  onClick={() => togglePlayCam(fsCamObj.camera)}
+                  title="Play / Pause (Space)"
+                >
+                  {playingMap[fsCamObj.camera] ? <Pause size={13} /> : <Play size={13} />}
+                  <span>{playingMap[fsCamObj.camera] ? 'Pause Stream' : 'Play Stream'}</span>
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => stepCam(fsCamObj, -25)} title="Shift+Left">
+                  <SkipBack size={12} /> -25f
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => stepCam(fsCamObj, -1)} title="Left arrow">
+                  <ChevronLeft size={12} /> -1f
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => stepCam(fsCamObj, 1)} title="Right arrow">
+                  +1f <ChevronRight size={12} />
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => stepCam(fsCamObj, 25)} title="Shift+Right">
+                  +25f <SkipForward size={12} />
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => resetCam(fsCamObj)}>
+                  <RotateCcw size={12} /> Reset
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <span className="mono" style={{ fontSize: 10.5, color: '#71717a' }}>
+                  Space Play · ←/→ Step · B Boxes · Esc Exit
+                </span>
+                <div className="seg-control">
+                  {LIVE_SPEEDS.map((sp) => (
+                    <button
+                      key={sp.key}
+                      type="button"
+                      className={`seg-btn ${(speedMap[fsCamObj.camera] ?? 1) === sp.key ? 'active' : ''}`}
+                      onClick={() => setSpeedCam(fsCamObj.camera, sp.key)}
+                    >
+                      {sp.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {activeCamObj && (
         <div className="card">
@@ -204,9 +631,11 @@ export function LiveMonitoringView({ run, camerasData, loading, onSelectGid }) {
                     <td colSpan={8} className="card-sub">No detections at this frame. Scrub slider to inspect active frames.</td>
                   </tr>
                 ) : (
-                  frameDets.detections.map((d) => (
+                  (frameDets.detections || [])
+                    .slice(detPage * detPageSize, (detPage + 1) * detPageSize)
+                    .map((d) => (
                     <tr key={`${d.tracklet_id}-${d.local_id}`} className="clickable" onClick={() => onSelectGid(d.global_id)}>
-                      <td><span className="badge badge-solid mono">G{d.global_id}</span></td>
+                      <td><span className="badge mono" style={gidColorStyle(d.global_id)}>G{d.global_id}</span></td>
                       <td className="mono">L{d.local_id}</td>
                       <td className="mono">#{d.tracklet_id}</td>
                       <td className="mono">{d.conf.toFixed(3)}</td>
@@ -224,6 +653,17 @@ export function LiveMonitoringView({ run, camerasData, loading, onSelectGid }) {
               </tbody>
             </table>
           </div>
+          {(frameDets?.detections || []).length > detPageSize && (
+            <Pagination
+              total={(frameDets?.detections || []).length}
+              page={detPage}
+              pageSize={detPageSize}
+              pageSizes={[10, 20, 40]}
+              onPageChange={setDetPage}
+              onPageSizeChange={setDetPageSize}
+              unit="detections"
+            />
+          )}
         </div>
       )}
     </div>
@@ -438,10 +878,11 @@ export function VideoViewerView({ run, onSelectGid }) {
                         />
                       </div>
                       <div>
-                        <div style={{ fontWeight: 600 }} className="mono">
-                          G{d.global_id} <span style={{ color: 'var(--ink-muted)', fontWeight: 400 }}>· L{d.local_id}</span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span className="badge mono" style={gidColorStyle(d.global_id)}>G{d.global_id}</span>
+                          <span className="mono" style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>L{d.local_id}</span>
                         </div>
-                        <div style={{ fontSize: 11, color: 'var(--ink-muted)' }} className="mono">
+                        <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginTop: 2 }} className="mono">
                           conf {d.conf.toFixed(2)} · pur {(d.purity * 100).toFixed(0)}%
                         </div>
                       </div>
@@ -464,20 +905,28 @@ export function GalleryView({ run, cameras, onSelectGid }) {
   const [gidFilter, setGidFilter] = useState('');
   const [minConf, setMinConf] = useState(0);
   const [data, setData] = useState(null);
-  const [offset, setOffset] = useState(0);
+  const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(18);
   const [sheets, setSheets] = useState(null);
+  const [sheetPage, setSheetPage] = useState(0);
+  const [sheetPageSize, setSheetPageSize] = useState(6);
   const [modalItem, setModalItem] = useState(null);
 
   useEffect(() => {
+    setPage(0);
+  }, [run, cameraFilter, gidFilter, minConf]);
+
+  useEffect(() => {
     setData(null);
-    fetch(`/api/detections?run=${encodeURIComponent(run)}&camera=${encodeURIComponent(cameraFilter)}&gid=${encodeURIComponent(gidFilter)}&min_conf=${minConf}&limit=36&offset=${offset}`)
+    fetch(`/api/detections?run=${encodeURIComponent(run)}&camera=${encodeURIComponent(cameraFilter)}&gid=${encodeURIComponent(gidFilter)}&min_conf=${minConf}&limit=${pageSize}&offset=${page * pageSize}`)
       .then((r) => r.json())
       .then(setData);
-  }, [run, cameraFilter, gidFilter, minConf, offset]);
+  }, [run, cameraFilter, gidFilter, minConf, page, pageSize]);
 
   useEffect(() => {
     setSheets(null);
-    fetch(`/api/identities?run=${encodeURIComponent(run)}&multi_only=1&limit=100`)
+    setSheetPage(0);
+    fetch(`/api/identities?run=${encodeURIComponent(run)}&multi_only=1&limit=500`)
       .then((r) => r.json())
       .then((d) => setSheets((d.items || []).filter((x) => x.gallery_file)));
   }, [run]);
@@ -494,7 +943,7 @@ export function GalleryView({ run, cameras, onSelectGid }) {
     setCameraFilter('');
     setGidFilter('');
     setMinConf(0);
-    setOffset(0);
+    setPage(0);
   };
 
   return (
@@ -511,7 +960,7 @@ export function GalleryView({ run, cameras, onSelectGid }) {
 
         {mode === 'crops' && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <select className="select" value={cameraFilter} onChange={(e) => { setCameraFilter(e.target.value); setOffset(0); }}>
+            <select className="select" value={cameraFilter} onChange={(e) => { setCameraFilter(e.target.value); setPage(0); }}>
               <option value="">All cameras</option>
               {cameras.map((c) => <option key={c} value={c}>{c}</option>)}
             </select>
@@ -522,12 +971,12 @@ export function GalleryView({ run, cameras, onSelectGid }) {
                 style={{ width: 128 }}
                 placeholder="Global ID"
                 value={gidFilter}
-                onChange={(e) => { setGidFilter(e.target.value.replace(/[^0-9]/g, '')); setOffset(0); }}
+                onChange={(e) => { setGidFilter(e.target.value.replace(/[^0-9]/g, '')); setPage(0); }}
               />
             </div>
             <label className="card-sub" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               Min Conf: <span className="mono">{minConf.toFixed(2)}</span>
-              <input type="range" className="range-slider" min={0} max={0.9} step={0.05} value={minConf} onChange={(e) => { setMinConf(Number(e.target.value)); setOffset(0); }} />
+              <input type="range" className="range-slider" min={0} max={0.9} step={0.05} value={minConf} onChange={(e) => { setMinConf(Number(e.target.value)); setPage(0); }} />
             </label>
             {hasGalleryFilters && (
               <button className="btn btn-sm" onClick={resetGalleryFilters}>
@@ -567,7 +1016,7 @@ export function GalleryView({ run, cameras, onSelectGid }) {
                     />
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span className="badge badge-solid mono">G{it.global_id}</span>
+                    <span className="badge mono" style={gidColorStyle(it.global_id)}>G{it.global_id}</span>
                     <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>L{it.local_id} · #{it.tracklet_id}</span>
                   </div>
                   <div style={{ fontSize: 11, color: 'var(--ink-secondary)', marginTop: 5 }} className="mono">
@@ -580,12 +1029,16 @@ export function GalleryView({ run, cameras, onSelectGid }) {
                 </div>
               ))}
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span className="card-sub">Showing {data.items.length} of {data.total} sampled tracklet detections</span>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button className="btn" disabled={offset === 0} onClick={() => setOffset((o) => Math.max(0, o - 36))}>Previous</button>
-                <button className="btn" disabled={offset + 36 >= data.total} onClick={() => setOffset((o) => o + 36)}>Next</button>
-              </div>
+            <div className="card" style={{ padding: '10px 16px' }}>
+              <Pagination
+                total={data.total || 0}
+                page={page}
+                pageSize={pageSize}
+                pageSizes={[12, 18, 36, 72]}
+                onPageChange={setPage}
+                onPageSizeChange={setPageSize}
+                unit="snapshots"
+              />
             </div>
           </>
         )
@@ -600,29 +1053,43 @@ export function GalleryView({ run, cameras, onSelectGid }) {
           </div>
         </div>
       ) : (
+        <>
         <div className="grid-2">
-          {sheets.map((it) => (
+          {sheets.slice(sheetPage * sheetPageSize, (sheetPage + 1) * sheetPageSize).map((it) => (
             <div key={it.global_id} className="card card-interactive" style={{ padding: 12, cursor: 'pointer' }} onClick={() => onSelectGid(it.global_id)}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                <span className="badge badge-solid mono">G{it.global_id}</span>
+                <span className="badge mono" style={gidColorStyle(it.global_id)}>G{it.global_id}</span>
                 <span className="card-sub mono">{it.camera_count} cams · {it.tracklet_count} tracklets · {it.confidence}</span>
               </div>
               <ImageWithSkeleton
                 src={`/api/asset?run=${encodeURIComponent(run)}&file=${encodeURIComponent(it.gallery_file)}`}
                 alt={`G${it.global_id}`}
-                style={{ width: '100%', height: 155, objectFit: 'contain', borderRadius: 6, border: '1px solid var(--border)', display: 'block', background: '#fff' }}
+                style={{ width: '100%', height: 155, objectFit: 'contain', borderRadius: 6, border: '1px solid var(--border)', display: 'block', background: 'var(--surface)' }}
               />
             </div>
           ))}
         </div>
+        <div className="card" style={{ padding: '10px 16px' }}>
+          <Pagination
+            total={sheets.length}
+            page={sheetPage}
+            pageSize={sheetPageSize}
+            pageSizes={[6, 12, 24]}
+            onPageChange={setSheetPage}
+            onPageSizeChange={setSheetPageSize}
+            unit="contact sheets"
+          />
+        </div>
+        </>
       )}
 
       {modalItem && (
         <div className="modal-backdrop" onClick={() => setModalItem(null)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="card-header">
-              <h3 className="card-title mono">
-                Global ID G{modalItem.global_id} · {modalItem.camera} · Frame {modalItem.frame} ({fmtTime(modalItem.time_sec)})
+              <h3 className="card-title mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span className="badge mono" style={gidColorStyle(modalItem.global_id)}>G{modalItem.global_id}</span>
+                <span>{modalItem.camera} · Frame {modalItem.frame} ({fmtTime(modalItem.time_sec)})</span>
               </h3>
               <div style={{ display: 'flex', gap: 8 }}>
                 <button className="btn btn-primary" onClick={() => { onSelectGid(modalItem.global_id); setModalItem(null); }}>

@@ -17,11 +17,18 @@ def make_tracklet(tid, cam_idx, start, end, emb, box=(100, 100, 140, 220), n_emb
     obs[:, 1] = local_id if local_id is not None else tid
     obs[:, 2:6] = box
     obs[:, 6] = 0.9
-    e = l2norm(emb[None, :] + 0.08 * rng.normal(size=(n_emb, len(emb)))).astype(np.float32)
-    t = Tracklet(tid=tid, camera=f"cam{cam_idx}", cam_idx=cam_idx, local_id=tid, seg=0, obs=obs, embs=e,
-                 emb_q=np.full(n_emb, 0.8), emb_frames=np.linspace(start, end, n_emb), fps=10.0)
-    t.descriptor = l2norm(e.mean(0)).astype(np.float32)
-    t.protos = e[:3].copy()
+    if n_emb > 0:
+        e = l2norm(emb[None, :] + 0.08 * rng.normal(size=(n_emb, len(emb)))).astype(np.float32)
+        t = Tracklet(tid=tid, camera=f"cam{cam_idx}", cam_idx=cam_idx, local_id=tid, seg=0, obs=obs, embs=e,
+                     emb_q=np.full(n_emb, 0.8), emb_frames=np.linspace(start, end, n_emb), fps=10.0)
+        t.descriptor = l2norm(e.mean(0)).astype(np.float32)
+        t.protos = e[:3].copy()
+    else:
+        empty = np.zeros((0, len(emb)), dtype=np.float32)
+        t = Tracklet(tid=tid, camera=f"cam{cam_idx}", cam_idx=cam_idx, local_id=tid, seg=0, obs=obs, embs=empty,
+                     emb_q=np.zeros(0, dtype=np.float32), emb_frames=np.zeros(0, dtype=np.float32), fps=10.0)
+        t.descriptor = None
+        t.protos = None
     return t
 
 
@@ -208,3 +215,59 @@ def test_non_destructive_centering_and_min_pool():
     assert np.allclose(info1["S"], info2["S"])
     for t, d0 in zip(ts, orig_desc):
         assert np.allclose(t.descriptor, d0)
+
+
+def test_short_fragment_can_match_cross_cam_after_same_cam_stitching():
+    e = identities(1)[0]
+    cfg = load_config(None, [
+        "association.center_mode=none",
+        "association.cross_cam_threshold=0.42",
+        "association.confirmed_threshold=0.95",
+        "association.min_cross_frames=10",
+        "association.min_cross_embeddings=3",
+        "association.color_veto_threshold=0.0",
+    ])
+    # Short 2-emb cam0 fragment should stitch with main cam0 tracklet, then merge cross-cam without permanent poison
+    a_main = make_tracklet(0, 0, 0, 30, e, n_emb=10, seed=1)
+    a_short = make_tracklet(1, 0, 32, 37, e, n_emb=2, seed=2)
+    b_cross = make_tracklet(2, 1, 5, 45, e, n_emb=10, seed=3)
+    gids, _ = associate(cfg, [a_main, a_short, b_cross])
+    assert len(set(gids.tolist())) == 1
+
+
+def test_orphan_chain_cannot_bypass_cluster_appearance():
+    e1, e2 = identities(2)
+    cfg = load_config(None, [
+        "association.center_mode=none",
+        "association.orphan_min_sim=0.45",
+        "association.attach_orphans=true",
+        "association.spatiotemporal.max_gap_sec=5.0",
+    ])
+    # Real embedded tracklet -> zero-emb orphan -> dissimilar 1-emb orphan must not attach
+    t_main = make_tracklet(0, 0, 0, 40, e1, n_emb=8, seed=10)
+    t_empty = make_tracklet(1, 0, 42, 55, e1, n_emb=0, seed=11)
+    t_wrong = make_tracklet(2, 0, 57, 70, e2, n_emb=1, seed=12)
+    gids, _ = associate(cfg, [t_main, t_empty, t_wrong])
+    assert gids[0] == gids[1]
+    assert gids[2] != gids[0]
+
+
+def test_csls_suppresses_hub_tracklet_and_preserves_mutual_match():
+    from cctrack.association import _apply_csls
+
+    # Tracklet 0 & 4 are a clean mutual match; tracklet 1..3 in cam1 act as a noisy lookalike hub cluster
+    ts = [_make_trk_ext(k, f"c{k % 2}", k % 2, 0, 20, np.eye(32, dtype=np.float32)[k]) for k in range(8)]
+    n = len(ts)
+    S = np.full((n, n), 0.10, dtype=np.float64)
+    np.fill_diagonal(S, 1.0)
+    # Hub tracklet 1 in cam1 is moderately close (0.48) to everything in cam0 (0, 2, 4, 6)
+    for ci0 in (0, 2, 4, 6):
+        S[1, ci0] = S[ci0, 1] = 0.48
+    # Mutual pair (0, 3) only likes each other strongly at 0.49
+    S[0, 3] = S[3, 0] = 0.49
+    forbid = np.eye(n, dtype=bool)
+    emb_idx = np.arange(n, dtype=int)
+    S_csls = _apply_csls(S, ts, forbid, emb_idx, alpha=0.30, top_k=3)
+    # Mutual low-hub pair (0, 3) stays higher than hub-loaded edge (0, 1) after hub subtraction
+    assert S_csls[0, 3] > S_csls[0, 1]
+    assert S_csls[0, 1] < S[0, 1]

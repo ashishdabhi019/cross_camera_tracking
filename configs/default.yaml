@@ -43,11 +43,11 @@ tracker:
 reid:
   backend: torchreid         # torchreid | onnx | color_hist (weak fallback, no weights needed)
   model_name: osnet_ain_x1_0
-  weights: models/osnet_ain_x1_0_msmt17.pt
+  weights: models/osnet_ain_finetuned.pt
   onnx_path: models/osnet_ain_x1_0_msmt17.onnx
   num_classes: 1041          # classifier size of the MSMT17 checkpoint (head is unused at inference)
   input_size: [256, 128]     # H, W
-  feature_mode: pre_relu_parts  # default | pre_relu_bn | pre_relu_parts (BNNeck + upper/lower parts)
+  feature_mode: default      # default (512-d global) | pre_relu_bn | pre_relu_parts
   part_weight: 0.45          # relative weight of upper & lower half BNNeck embeddings
   flip_tta: true             # average embedding of image + horizontal flip
   camera_white_balance: false  # gray-world colour normalisation per camera before embedding.
@@ -85,7 +85,7 @@ tracklets:
     enabled: true
     center_for_split: true   # remove global camera/backbone bias before evaluating split cosines
     threshold: 0.40          # centered cosine similarity between halves below which we split
-    min_support: 3           # min embeddings on each side of a cut (over-splitting is cheap: stage 3 re-merges)
+    min_support: 5           # min embeddings on each side (avoids chopping 3-crop corner entries)
     max_splits: 4
     cut_at_interactions: false  # (off by default - mixed results in testing) also cut at person-person occlusions (where ID switches happen);
                                 # stage 3 re-links the pieces. A/B test this on your footage.
@@ -96,12 +96,17 @@ tracklets:
 # ---------------- 6. Cross-camera association ------------------------
 association:
   method: agglomerative      # agglomerative (recommended) | hungarian (baseline)
-  mean_weight: 0.65          # sim = w*cos(mean) + (1-w)*chamfer(prototypes)
-  cross_cam_threshold: 0.35  # probable/merge threshold across different cameras (centered space)
-  same_cam_threshold: 0.31   # merge threshold, same camera (fragment stitching); lower: motion also confirms
-  confirmed_threshold: 0.46  # high-confidence match tier threshold
-  pair_floor_margin: 0.17    # no merge if ANY member pair is below (threshold - margin); stops chaining
-  ambiguity_margin: 0.03     # borderline (<confirmed) matches must beat rival same-cam candidates by >= this
+  mean_weight: 0.85          # sim = w*cos(mean) + (1-w)*chamfer(prototypes)
+  csls_alpha: 0.0            # optional mutual hubness subtraction (0.0 keeps strict VAL 0-FP baseline)
+  csls_k: 8                  # top cross-camera peers used when CSLS is enabled
+  cross_cam_threshold: 0.42  # probable/merge threshold across different cameras (centered space)
+  same_cam_threshold: 0.35   # merge threshold, same camera within short occlusion gap
+  same_cam_long_threshold: 0.38  # stricter same-cam threshold after long absence (> stitch gap)
+  same_cam_stitch_gap_sec: 120.0 # seconds; longer gaps behave like re-entry rather than occlusion
+  confirmed_threshold: 0.48  # high-confidence match tier threshold
+  pair_floor_margin: 0.08    # no merge if ANY member pair is below (threshold - margin); stops chaining
+  floor_relax_margin: 0.0    # keep outlier relaxation disabled to prevent cross-cam lookalike merges
+  ambiguity_margin: 0.015    # borderline (<confirmed) matches must beat rival mutually-exclusive candidates
   min_cross_frames: 10       # short low-evidence tracks stay unresolved unless strong unambiguous match
   min_cross_embeddings: 3
   color_veto_threshold: 0.45 # reject pairs where BOTH torso and legs HSV histograms fall below this

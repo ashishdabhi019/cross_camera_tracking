@@ -128,7 +128,7 @@ export function ImageWithSkeleton({ src, alt, style = {}, className = '', loadin
   const [loaded, setLoaded] = useState(false);
 
   return (
-    <div style={{ position: 'relative', width: '100%', height: style.height || '100%', overflow: 'hidden', borderRadius: style.borderRadius || 0, background: '#111' }}>
+    <div style={{ position: 'relative', width: '100%', height: style.height || '100%', overflow: 'hidden', borderRadius: style.borderRadius || 0, background: 'var(--stage-bg)' }}>
       {!loaded && (
         <div className="skeleton-block" style={{ position: 'absolute', inset: 0, borderRadius: style.borderRadius || 0 }} />
       )}
