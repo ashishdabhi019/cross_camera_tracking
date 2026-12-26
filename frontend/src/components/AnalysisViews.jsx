@@ -1301,31 +1301,36 @@ export function HistoryView({ runs, currentRun, loading, onSelectRun }) {
                 <th>Uncertain Pairs</th>
                 <th>Disk Size</th>
                 <th>Artifacts</th>
-                <th></th>
+                <th style={{ textAlign: 'right' }}>Status</th>
               </tr>
             </thead>
             <tbody>
               {pagedRuns.map((r) => (
                 <tr key={r.name} className={r.name === currentRun ? 'selected' : ''}>
                   <td className="mono nowrap" style={{ fontWeight: 600 }}>{r.name}</td>
-                  <td className="mono nowrap">{r.updated_at}</td>
-                  <td className="mono">{r.cameras.length}</td>
-                  <td className="mono">{r.n_tracklets}</td>
-                  <td className="mono nowrap">{r.n_identities} ({r.n_identities_multi_camera})</td>
-                  <td className="mono">{r.n_uncertain_pairs}</td>
-                  <td className="mono nowrap">{r.disk_mb} MB</td>
-                  <td style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                    {r.has_metrics && <span className="badge badge-info">metrics</span>}
-                    {r.gallery_count > 0 && <span className="badge">{r.gallery_count} gallery</span>}
-                    {r.has_annotated_videos && <span className="badge">annotated mp4</span>}
-                    {r.has_mosaic && <span className="badge">mosaic</span>}
-                  </td>
+                  <td className="mono nowrap tnum">{r.updated_at}</td>
+                  <td className="mono tnum">{r.cameras.length}</td>
+                  <td className="mono tnum">{r.n_tracklets}</td>
+                  <td className="mono nowrap tnum">{r.n_identities} ({r.n_identities_multi_camera})</td>
+                  <td className="mono tnum">{r.n_uncertain_pairs}</td>
+                  <td className="mono nowrap tnum">{r.disk_mb} MB</td>
                   <td>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                      {r.has_metrics && <span className="badge badge-info">metrics</span>}
+                      {r.gallery_count > 0 && <span className="badge">{r.gallery_count} gallery</span>}
+                      {r.has_annotated_videos && <span className="badge">annotated mp4</span>}
+                      {r.has_mosaic && <span className="badge">mosaic</span>}
+                      {!r.has_metrics && !(r.gallery_count > 0) && !r.has_annotated_videos && !r.has_mosaic && (
+                        <span style={{ color: 'var(--ink-muted)' }}>—</span>
+                      )}
+                    </div>
+                  </td>
+                  <td className="nowrap" style={{ textAlign: 'right' }}>
                     <button
                       className={`btn btn-sm ${r.name === currentRun ? 'btn-primary' : ''}`}
                       onClick={() => onSelectRun(r.name)}
                     >
-                      {r.name === currentRun ? 'Active' : 'Load Run'}
+                      {r.name === currentRun ? <><Check size={12} /> Active</> : 'Load Run'}
                     </button>
                   </td>
                 </tr>
